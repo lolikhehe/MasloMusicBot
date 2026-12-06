@@ -25,6 +25,8 @@ pub struct YtDlp {
     download_timeout: Duration,
     concurrent_fragments: u8,
     ffmpeg_threads: u8,
+    cookies_path: Option<PathBuf>,
+    extractor_args: Option<String>,
     /// Metadata/search calls spawn a ytdlprs probe per cache miss; a small
     /// dedicated semaphore keeps an inline-cache stampede bounded without
     /// throttling full downloads (those use the downloader semaphore).
@@ -52,7 +54,24 @@ impl YtDlp {
             download_timeout: config.download_timeout,
             concurrent_fragments: config.ytdlp_concurrent_fragments,
             ffmpeg_threads: config.ffmpeg_threads,
+            cookies_path: config.ytdlp_cookies_path.clone(),
+            extractor_args: build_youtube_extractor_args(
+                config.ytdlp_player_client.as_deref(),
+                config.ytdlp_po_token.as_deref(),
+                config.ytdlp_visitor_data.as_deref(),
+            ),
             metadata_semaphore: Arc::new(Semaphore::new(config.ytdlp_metadata_concurrency)),
+        }
+    }
+
+    fn push_auth_args<'a>(&'a self, args: &mut Vec<&'a str>) {
+        if let Some(cookies) = self.cookies_path.as_deref().and_then(|p| p.to_str()) {
+            args.push("--cookies");
+            args.push(cookies);
+        }
+        if let Some(extractor_args) = self.extractor_args.as_deref() {
+            args.push("--extractor-args");
+            args.push(extractor_args);
         }
     }
 
@@ -91,27 +110,24 @@ impl YtDlp {
         let limit = limit.clamp(1, 20);
         let target = format!("{prefix}{limit}:{query}");
         let limit_arg = limit.to_string();
-        let output = self
-            .run_metadata(
-                &[
-                    "--ignore-config",
-                    "--dump-single-json",
-                    "--flat-playlist",
-                    "--skip-download",
-                    "--no-warnings",
-                    "--ignore-errors",
-                    "--playlist-end",
-                    &limit_arg,
-                    "--socket-timeout",
-                    "15",
-                    "--retries",
-                    "2",
-                    "--",
-                    &target,
-                ],
-                self.metadata_timeout,
-            )
-            .await?;
+        let mut args = vec![
+            "--ignore-config",
+            "--dump-single-json",
+            "--flat-playlist",
+            "--skip-download",
+            "--no-warnings",
+            "--ignore-errors",
+            "--playlist-end",
+            &limit_arg,
+            "--socket-timeout",
+            "15",
+            "--retries",
+            "2",
+        ];
+        self.push_auth_args(&mut args);
+        args.push("--");
+        args.push(&target);
+        let output = self.run_metadata(&args, self.metadata_timeout).await?;
 
         if !output.status.success() {
             return Err(classify_failure(
@@ -137,24 +153,21 @@ impl YtDlp {
     }
 
     pub async fn metadata(&self, url: &str) -> Result<MediaInfo, DownloadError> {
-        let output = self
-            .run_metadata(
-                &[
-                    "--ignore-config",
-                    "--dump-single-json",
-                    "--no-playlist",
-                    "--skip-download",
-                    "--no-warnings",
-                    "--socket-timeout",
-                    "15",
-                    "--retries",
-                    "2",
-                    "--",
-                    url,
-                ],
-                self.metadata_timeout,
-            )
-            .await?;
+        let mut args = vec![
+            "--ignore-config",
+            "--dump-single-json",
+            "--no-playlist",
+            "--skip-download",
+            "--no-warnings",
+            "--socket-timeout",
+            "15",
+            "--retries",
+            "2",
+        ];
+        self.push_auth_args(&mut args);
+        args.push("--");
+        args.push(url);
+        let output = self.run_metadata(&args, self.metadata_timeout).await?;
         if !output.status.success() {
             return Err(classify_failure(
                 &String::from_utf8_lossy(&output.stderr),
@@ -181,27 +194,25 @@ impl YtDlp {
             .as_deref()
             .ok_or_else(|| DownloadError::Unsupported("album has no URL".to_owned()))?;
         let limit = limit.clamp(1, 50);
-        let output = self
-            .run_metadata(
-                &[
-                    "--ignore-config",
-                    "--dump-single-json",
-                    "--flat-playlist",
-                    "--skip-download",
-                    "--no-warnings",
-                    "--ignore-errors",
-                    "--playlist-end",
-                    &limit.to_string(),
-                    "--socket-timeout",
-                    "15",
-                    "--retries",
-                    "2",
-                    "--",
-                    url,
-                ],
-                self.metadata_timeout,
-            )
-            .await?;
+        let limit_arg = limit.to_string();
+        let mut args = vec![
+            "--ignore-config",
+            "--dump-single-json",
+            "--flat-playlist",
+            "--skip-download",
+            "--no-warnings",
+            "--ignore-errors",
+            "--playlist-end",
+            &limit_arg,
+            "--socket-timeout",
+            "15",
+            "--retries",
+            "2",
+        ];
+        self.push_auth_args(&mut args);
+        args.push("--");
+        args.push(url);
+        let output = self.run_metadata(&args, self.metadata_timeout).await?;
         if !output.status.success() {
             return Err(classify_failure(
                 &String::from_utf8_lossy(&output.stderr),
@@ -262,7 +273,7 @@ impl YtDlp {
         let fragments_arg = self.concurrent_fragments.to_string();
         let output_template_str = output_template.to_string_lossy();
         let target = &target_arg;
-        let args: Vec<&str> = vec![
+        let mut args: Vec<&str> = vec![
             "--ignore-config",
             "--no-playlist",
             "--no-warnings",
@@ -283,9 +294,10 @@ impl YtDlp {
             &output_template_str,
             "--print",
             "after_move:filepath",
-            "--",
-            target,
         ];
+        self.push_auth_args(&mut args);
+        args.push("--");
+        args.push(target);
         let output = self.run(&args, self.download_timeout).await?;
         let printed_path = stdout_last_line(&output.stdout);
 
@@ -458,7 +470,7 @@ impl YtDlp {
         args: &[&str],
         timeout: Duration,
     ) -> Result<std::process::Output, DownloadError> {
-        debug!(binary = %self.binary, ?args, "running ytdlprs");
+        debug!(binary = %self.binary, has_cookies = self.cookies_path.is_some(), "running ytdlprs");
         let mut command = Command::new(&self.binary);
         command
             .args(args)
@@ -788,6 +800,24 @@ async fn read_info(path: &Option<PathBuf>) -> Result<Option<Info>, DownloadError
     }
 }
 
+fn build_youtube_extractor_args(
+    player_client: Option<&str>,
+    po_token: Option<&str>,
+    visitor_data: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(client) = player_client.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("player_client={client}"));
+    }
+    if let Some(token) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("po_token={token}"));
+    }
+    if let Some(vd) = visitor_data.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("visitor_data={vd}"));
+    }
+    (!parts.is_empty()).then(|| format!("youtube:{}", parts.join(";")))
+}
+
 /// Wording for the semaphore-queue timeout, kept outside manager.rs's
 /// `is_transient` match patterns so it isn't retried across every source.
 fn queue_timeout_message(timeout: Duration) -> String {
@@ -955,6 +985,15 @@ mod tests {
         assert!(needs_transcode("mp4", 192));
         assert!(!needs_transcode("flac", 0));
         assert!(needs_transcode("m4a", 0));
+    }
+
+    #[test]
+    fn builds_youtube_extractor_args_when_set() {
+        assert_eq!(build_youtube_extractor_args(None, None, None), None);
+        assert_eq!(
+            build_youtube_extractor_args(Some("ios,android_vr"), Some("ios+tok"), None).as_deref(),
+            Some("youtube:player_client=ios,android_vr;po_token=ios+tok")
+        );
     }
 
     #[test]

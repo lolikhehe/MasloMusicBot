@@ -66,6 +66,15 @@ pub struct Config {
     pub worker_drain_cap: usize,
     /// Tightens in-memory cache bounds for small (256-512 MB) containers.
     pub low_memory: bool,
+    /// Optional Netscape cookies file path passed to ytdlprs (`--cookies`).
+    /// Populated from `YTDLP_COOKIES_PATH`, `YTDLP_COOKIES_B64`, or `YTDLP_COOKIES`.
+    pub ytdlp_cookies_path: Option<PathBuf>,
+    /// Optional YouTube Innertube client override (`YTDLP_PLAYER_CLIENT`).
+    pub ytdlp_player_client: Option<String>,
+    /// Optional YouTube PoToken (`YTDLP_PO_TOKEN`, e.g. `ios+...` or raw token).
+    pub ytdlp_po_token: Option<String>,
+    /// Optional YouTube visitorData override (`YTDLP_VISITOR_DATA`).
+    pub ytdlp_visitor_data: Option<String>,
 }
 
 impl Config {
@@ -191,6 +200,10 @@ impl Config {
         if tmp_dir.as_os_str().is_empty() {
             tmp_dir = PathBuf::from("./data/tmp");
         }
+        let ytdlp_cookies_path = resolve_ytdlp_cookies_path(&tmp_dir)?;
+        let ytdlp_player_client = env_optional("YTDLP_PLAYER_CLIENT");
+        let ytdlp_po_token = env_optional("YTDLP_PO_TOKEN");
+        let ytdlp_visitor_data = env_optional("YTDLP_VISITOR_DATA");
 
         Ok(Self {
             token,
@@ -242,6 +255,10 @@ impl Config {
             collage_concurrency,
             worker_drain_cap,
             low_memory,
+            ytdlp_cookies_path,
+            ytdlp_player_client,
+            ytdlp_po_token,
+            ytdlp_visitor_data,
         })
     }
 
@@ -365,6 +382,122 @@ fn parse_providers(value: &str, allowed: &[Provider]) -> Result<HashSet<Provider
     Ok(result)
 }
 
+fn resolve_ytdlp_cookies_path(tmp_dir: &std::path::Path) -> Result<Option<PathBuf>> {
+    if let Some(raw_path) = env_optional("YTDLP_COOKIES_PATH") {
+        let path = PathBuf::from(&raw_path);
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("YTDLP_COOKIES_PATH does not exist: {raw_path}"))?;
+        if !meta.is_file() {
+            bail!("YTDLP_COOKIES_PATH is not a file: {raw_path}");
+        }
+        return Ok(Some(path));
+    }
+
+    let cookie_bytes = if let Some(b64) = env_optional("YTDLP_COOKIES_B64") {
+        decode_base64(&b64).context("YTDLP_COOKIES_B64 is not valid base64")?
+    } else if let Some(raw) = env_optional("YTDLP_COOKIES") {
+        normalize_cookie_text(&raw).into_bytes()
+    } else {
+        return Ok(None);
+    };
+
+    if cookie_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        bail!("YTDLP_COOKIES / YTDLP_COOKIES_B64 decoded to empty content");
+    }
+
+    std::fs::create_dir_all(tmp_dir).with_context(|| {
+        format!(
+            "cannot create TMP_DIR {} for ytdlprs cookies",
+            tmp_dir.display()
+        )
+    })?;
+    let dest = tmp_dir.join("ytdlprs-cookies.txt");
+    write_restricted_file(&dest, &cookie_bytes)
+        .with_context(|| format!("cannot write ytdlprs cookies file at {}", dest.display()))?;
+    Ok(Some(dest))
+}
+
+fn write_restricted_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
+fn normalize_cookie_text(raw: &str) -> String {
+    if !raw.contains('\n') && raw.contains("\\n") {
+        raw.replace("\\r\\n", "\n")
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Minimal RFC 4648 base64 decoder (accepts standard or URL-safe alphabets and
+/// ignores ASCII whitespace so pasted multi-line base64 blocks work cleanly).
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            continue;
+        }
+        if pad > 0 {
+            bail!("unexpected character after base64 padding");
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => bail!("invalid base64 byte"),
+        };
+        vals.push(v);
+    }
+    if pad > 2 || !(vals.len() + pad).is_multiple_of(4) && pad > 0 || vals.len() % 4 == 1 {
+        bail!("invalid base64 length");
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        match chunk.len() {
+            4 => {
+                out.push((chunk[0] << 2) | (chunk[1] >> 4));
+                out.push((chunk[1] << 4) | (chunk[2] >> 2));
+                out.push((chunk[2] << 6) | chunk[3]);
+            }
+            3 => {
+                out.push((chunk[0] << 2) | (chunk[1] >> 4));
+                out.push((chunk[1] << 4) | (chunk[2] >> 2));
+            }
+            2 => {
+                out.push((chunk[0] << 2) | (chunk[1] >> 4));
+            }
+            _ => bail!("invalid base64 quantum"),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +548,25 @@ mod tests {
         let clipped = clip(&"x".repeat(80));
         assert_eq!(clipped.chars().count(), 65);
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn decodes_standard_and_urlsafe_base64() {
+        assert_eq!(
+            decode_base64("SGVsbG8s\nIHdvcmxkIQ==").unwrap(),
+            b"Hello, world!"
+        );
+        assert_eq!(decode_base64("Zm9vYmFy").unwrap(), b"foobar");
+        assert_eq!(decode_base64("Pj8_").unwrap(), b">??");
+        assert!(decode_base64("A").is_err());
+        assert!(decode_base64("ab!d").is_err());
+    }
+
+    #[test]
+    fn normalizes_escaped_single_line_cookies() {
+        let one_line = r"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tPREF\ttz=UTC";
+        let normalized = normalize_cookie_text(one_line);
+        assert!(normalized.contains('\n'));
+        assert!(normalized.contains('\t'));
     }
 }

@@ -861,6 +861,10 @@ mod tests {
             collage_concurrency: 1,
             worker_drain_cap: 4,
             low_memory: true,
+            ytdlp_cookies_path: None,
+            ytdlp_player_client: None,
+            ytdlp_po_token: None,
+            ytdlp_visitor_data: None,
         }
     }
 }
