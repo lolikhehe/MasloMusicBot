@@ -99,11 +99,17 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
         if let Some(user) = msg.from.as_ref() {
             let _ = state.take_pending_import(user.id.0 as i64).await?;
         }
+        let Some(command) = commands::parse_command(text, &state.bot_username) else {
+            // Command addressed to another bot (`/cmd@OtherBot`): stay silent.
+            return Ok(());
+        };
+        // In groups, ignore unknown commands (likely meant for another bot)
+        // instead of replying with `/help`.
+        if !msg.chat.is_private() && matches!(command, Command::Unknown(_)) {
+            return Ok(());
+        }
         // An admin must be able to enable the group before it is allowed.
-        let groupmode = text
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("/groupmode");
+        let groupmode = matches!(command, Command::GroupMode(_));
         if !msg.chat.is_private() && !groupmode && !state.chat_allowed(msg.chat.id.0).await? {
             let lang = common::domain::Lang::from_telegram_hint(
                 msg.from
@@ -114,22 +120,55 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
             send::send_html(&bot, msg.chat.id, i18n::private_only(lang)).await?;
             return Ok(());
         }
-        return match commands::parse_command(text, &state.bot_username) {
-            Some(Command::Unknown(_)) => {
+        return match command {
+            Command::Unknown(_) => {
                 commands::handle_command(&state, &bot, &msg, Command::Help).await
             }
-            Some(command) => commands::handle_command(&state, &bot, &msg, command).await,
-            None => Ok(()),
+            command => commands::handle_command(&state, &bot, &msg, command).await,
         };
     }
 
-    if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-        let lang = common::domain::Lang::from_telegram_hint(
-            msg.from.as_ref().and_then(|u| u.language_code.as_deref()),
+    let input = entity_url(&msg).map_or(Cow::Borrowed(text), Cow::Owned);
+
+    // In groups/supergroups (including channel-linked discussion chats where
+    // the bot receives every message), stay completely silent on casual chat
+    // text, non-music links, and disabled groups. When `/groupmode on` is
+    // enabled, auto-handle recognized music links (Spotify, YouTube, Deezer,
+    // SoundCloud, Apple Music, Bandcamp) without requiring a slash command.
+    if !msg.chat.is_private() {
+        let parsed = parse_input(&input);
+        if !matches!(parsed, ParsedInput::Track(_) | ParsedInput::Album(_)) {
+            return Ok(());
+        }
+        if !state.chat_allowed(msg.chat.id.0).await? {
+            return Ok(());
+        }
+        let Some(from) = msg.from.as_ref() else {
+            return Ok(());
+        };
+        let user_id = from.id.0 as i64;
+        let preferred = common::domain::Lang::from_telegram_hint(
+            from.language_code.as_deref(),
             state.config.default_lang,
         );
-        send::send_html(&bot, msg.chat.id, i18n::private_only(lang)).await?;
-        return Ok(());
+        let (user_res, allowed_res) = tokio::join!(
+            state.db.ensure_user(user_id, preferred),
+            state.limiter.allow(user_id),
+        );
+        let user = user_res?;
+        if (user.banned && !state.config.is_admin(user_id)) || !allowed_res? {
+            return Ok(());
+        }
+        info!(user_id, "handling group music link");
+        return match parsed {
+            ParsedInput::Track(request) => {
+                handle_track(&state, &bot, msg.chat.id, user_id, &user, request).await
+            }
+            ParsedInput::Album(album) => {
+                handle_album(&state, &bot, msg.chat.id, user.lang, album, user_id).await
+            }
+            _ => Ok(()),
+        };
     }
 
     let Some(from) = msg.from.as_ref() else {
@@ -171,39 +210,37 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
     // Spec §10: user texts must not be logged beyond debugging, so we log the
     // routing decision rather than the text itself. Borrowed when there is no
     // hidden URL entity, which is the common case.
-    let input = entity_url(&msg).map_or(Cow::Borrowed(text), Cow::Owned);
     info!(user_id, "handling input");
 
-    match parse_input(&input) {
-        ParsedInput::Track(request) => {
-            handle_track(&state, &bot, msg.chat.id, user_id, &user, request).await
-        }
-        ParsedInput::Album(album) => {
-            handle_album(&state, &bot, msg.chat.id, lang, album, user_id).await
-        }
+    handle_user_input(&state, &bot, msg.chat.id, user_id, &user, &input).await
+}
+
+pub(crate) async fn handle_user_input(
+    state: &AppState,
+    bot: &Bot,
+    chat: ChatId,
+    user_id: i64,
+    user: &common::domain::UserRecord,
+    input: &str,
+) -> HandlerResult {
+    let lang = user.lang;
+    match parse_input(input) {
+        ParsedInput::Track(request) => handle_track(state, bot, chat, user_id, user, request).await,
+        ParsedInput::Album(album) => handle_album(state, bot, chat, lang, album, user_id).await,
         ParsedInput::Search(query) => {
             let query = query.trim();
             if query.is_empty() {
-                send::send_html(&bot, msg.chat.id, i18n::no_results(lang)).await?;
+                send::send_html(bot, chat, i18n::no_results(lang)).await?;
                 Ok(())
             } else {
-                handle_search(
-                    &state,
-                    &bot,
-                    msg.chat.id,
-                    lang,
-                    query,
-                    user.search_source,
-                    user_id,
-                )
-                .await
+                handle_search(state, bot, chat, lang, query, user.search_source, user_id).await
             }
         }
         ParsedInput::Unsupported(reason) => {
             warn!(%reason, "unsupported input");
             send::send_html(
-                &bot,
-                msg.chat.id,
+                bot,
+                chat,
                 i18n::error(lang, &DownloadError::Unsupported(reason)),
             )
             .await?;

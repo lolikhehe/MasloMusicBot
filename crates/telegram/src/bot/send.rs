@@ -143,6 +143,9 @@ pub fn extract_file_id(message: &Message) -> Option<(String, String)> {
 }
 
 pub fn is_invalid_file_id(error: &teloxide::RequestError) -> bool {
+    if !matches!(error, teloxide::RequestError::Api(_)) {
+        return false;
+    }
     let text = error.to_string().to_ascii_lowercase();
     text.contains("file_id")
         || text.contains("file identifier")

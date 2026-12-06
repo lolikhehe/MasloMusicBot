@@ -164,6 +164,8 @@ pub enum Command {
     /// `/alb <name>` — search public album catalogs (Deezer / Apple Music) and
     /// download the chosen album track by track.
     AlbumSearch(Option<String>),
+    /// `/trk <query or link>` — search or download a track (works in groups too).
+    TrackSearch(Option<String>),
     /// `/profile` / `/lbstats` [period] — listening summary (ListenBrainz or local library).
     Profile(Option<String>),
     /// `/collage <tracks|albums|artists> [NxN] [period]` — PNG chart.
@@ -242,6 +244,7 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<Command> {
             Command::ListenBrainz((!args.is_empty()).then_some(args))
         }
         "alb" => Command::AlbumSearch((!args.is_empty()).then_some(args)),
+        "trk" | "track" | "трек" => Command::TrackSearch((!args.is_empty()).then_some(args)),
         "profile" | "lbstats" | "lastfmstats" => {
             Command::Profile((!args.is_empty()).then_some(args))
         }
@@ -1162,10 +1165,14 @@ pub async fn handle_command(
         Command::GroupMode(value) => {
             // The static ADMIN_IDS list is not enough: a group owner/admin must
             // be able to opt the group in. Query Telegram for chat privileges.
-            let chat_admin = matches!(
-                bot.get_chat_member(msg.chat.id, user.id).await,
-                Ok(member) if member.is_privileged()
-            );
+            let chat_admin = msg
+                .sender_chat
+                .as_ref()
+                .is_some_and(|chat| chat.id == msg.chat.id)
+                || matches!(
+                    bot.get_chat_member(msg.chat.id, user.id).await,
+                    Ok(member) if member.is_privileged()
+                );
             if !is_admin && !chat_admin {
                 send_plain(bot, msg.chat.id, i18n::admin_only(lang)).await?;
                 return Ok(());
@@ -1318,6 +1325,38 @@ pub async fn handle_command(
                     .await?;
             }
         }
+        Command::TrackSearch(query) => {
+            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
+                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
+                return Ok(());
+            }
+            let Some(query) = query
+                .as_deref()
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+            else {
+                send_plain(bot, msg.chat.id, i18n::track_search_usage(lang)).await?;
+                return Ok(());
+            };
+            if !state.limiter.allow(user_id).await? {
+                send_plain(
+                    bot,
+                    msg.chat.id,
+                    i18n::rate_limited(lang, state.config.rate_limit_per_min),
+                )
+                .await?;
+                return Ok(());
+            }
+            crate::bot::handlers::handle_user_input(
+                state,
+                bot,
+                msg.chat.id,
+                user_id,
+                &user_record,
+                query,
+            )
+            .await?;
+        }
         Command::Purge(input) => {
             if !is_admin {
                 send_plain(bot, msg.chat.id, i18n::admin_only(lang)).await?;
@@ -1396,9 +1435,10 @@ async fn send_plain(
     chat: ChatId,
     text: impl Into<String>,
 ) -> Result<(), teloxide::RequestError> {
-    // Some strings contain HTML markup; only parse those that need it.
+    // Some strings contain HTML markup or escaped entities (`&lt;`); parse
+    // those as HTML so entities are rendered instead of shown literally.
     let text = text.into();
-    let html = text.contains('<');
+    let html = text.contains('<') || text.contains("&lt;") || text.contains("&gt;");
     let result = if html {
         crate::bot::send::with_retry_after(|| {
             bot.send_message(chat, text.clone())
@@ -1516,6 +1556,19 @@ mod tests {
             parse_command("/alb", "bot"),
             Some(Command::AlbumSearch(None))
         );
+        assert_eq!(
+            parse_command("/trk Candlemass Solitude", "bot"),
+            Some(Command::TrackSearch(Some("Candlemass Solitude".into())))
+        );
+        assert_eq!(
+            parse_command("/track@bot Metallica", "bot"),
+            Some(Command::TrackSearch(Some("Metallica".into())))
+        );
+        assert_eq!(
+            parse_command("/трек", "bot"),
+            Some(Command::TrackSearch(None))
+        );
+        assert_eq!(parse_command("/trk@otherbot test", "bot"), None);
         assert_eq!(parse_command("/changelog", "bot"), Some(Command::Changelog));
         assert_eq!(parse_command("/me", "bot"), Some(Command::UserStats));
         assert_eq!(

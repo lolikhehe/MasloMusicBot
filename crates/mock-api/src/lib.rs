@@ -226,7 +226,7 @@ pub fn bot_api_response(
         "sendmessage" | "sendaudio" | "sendphoto" | "editmessagetext" => {
             let payload: Value = serde_json::from_str(&request.body)
                 .unwrap_or_else(|_| json!({"raw": request.body}));
-            let chat_id = payload["chat_id"].clone();
+            let chat_id = payload["chat_id"].as_i64().unwrap_or(1);
             let id = message_id.fetch_add(1, Ordering::Relaxed);
             if shared.record_history {
                 if method == "sendmessage" {

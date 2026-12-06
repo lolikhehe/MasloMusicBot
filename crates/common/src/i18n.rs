@@ -95,11 +95,16 @@ pub fn help(lang: Lang, is_admin: bool) -> String {
         "<b>Як користуватися</b>\n\n• Приватний чат: надішліть посилання або <code>Виконавець — Назва</code>.\n• Інлайн: <code>@this_bot запит</code> у будь-якому чаті. Порожній запит з підключеним ListenBrainz запропонує те, що грає зараз.\n• Альбоми та плейлисти завантажуються по одному треку з повідомленням про прогрес. Знайти альбом за назвою: <code>/alb &lt;назва&gt;</code>.\n• Повторні запити віддаються з кешу.\n\n<b>Команди</b>\n/start — про бота\n/help — ця довідка\n/settings — мова, якість (kbps або FLAC lossless), джерело, теги, статистика й автовидалення\n/alb &lt;назва&gt; — знайти альбом, переглянути інфо про гурт/альбом і завантажити\n/lb [нік|off] — підключити ListenBrainz (порожній inline-запит запропонує те, що грає зараз)\n/import [список] — імпорт плейлиста; без аргументу наступне повідомлення (файл або рядки «Виконавець – Назва») вважається списком\n/profile [період] — статистика й топ-треки (ListenBrainz або локальна історія; увімкни в /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [період] — PNG-колаж топу (ListenBrainz або локальна історія)\n/genres [5..20] [період] — графік жанрів із твоїх завантажень (увімкни аналізатор у /settings)\n/lyrics [Виконавець — Назва] — текст пісні з публічних джерел (без аргументу: останній трек; або відповідь на аудіо)\n/changelog — показати список змін\n/me — твоя статистика та улюблені жанри\n/queue — останні завантаження\n/cancel &lt;id&gt; — скасувати активне завантаження\n/stop — зупинити всі твої активні дії одразу\n/convert auto|m4a|mp3|flac|opus — формат; відповідь на трек конвертує саме його\n/normalize on|off — вирівнювання гучності ffmpeg\n/playlist &lt;назва&gt; — пошук публічних плейлистів\n/fav — твої збережені ⭐ треки (тапни ☆ під треком, щоб зберегти)\n/similar — відповідь на мій трек: до 10 схожих треків\n/artist &lt;ім'я&gt; — топ треків виконавця\n/cover — відповідь на мій трек: обкладинка альбома у повному розмірі\n/albums — твої збережені альбоми\n/recognize — відповідь на аудіофайл: розпізнати за звучанням\n/groupmode on|off — адмін: дозволити бота в цій групі\n/history [період] — остання історія прослуховувань\n/dynamics [період] — графік динаміки жанрів за часом\n/digest daily|weekly|off — персональний дайджест у приватні повідомлення\n/digest quiet HH-HH|off — тихі години за UTC\n/digest status — поточний розклад дайджесту",
     );
     let base = format!(
-        "{base}{}",
+        "{base}{}{}",
         pick(
             lang,
             "\n/recs — personalized picks\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcast feeds in this chat",
             "\n/recs — персональні рекомендації\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — подкасти в цьому чаті",
+        ),
+        pick(
+            lang,
+            "\n/trk &lt;name or link&gt; — find and download a track (works in groups too)",
+            "\n/trk &lt;назва або посилання&gt; — знайти й завантажити трек (зручно в групах)",
         )
     );
     if is_admin {
@@ -1120,6 +1125,14 @@ pub fn album_search_usage(lang: Lang) -> &'static str {
         lang,
         "Usage: /alb &lt;album name&gt;\nExample: /alb Master of Puppets",
         "Використання: /alb &lt;назва альбому&gt;\nПриклад: /alb Master of Puppets",
+    )
+}
+
+pub fn track_search_usage(lang: Lang) -> &'static str {
+    pick(
+        lang,
+        "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude",
+        "Використання: /trk &lt;назва треку або посилання&gt;\nПриклад: /trk Candlemass Solitude",
     )
 }
 

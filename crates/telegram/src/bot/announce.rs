@@ -1,9 +1,10 @@
-//! Major-version release-notes broadcast.
+//! Release-notes broadcast.
 //!
-//! Called once at startup, after Telegram connectivity is confirmed. Patch and
-//! minor releases are intentionally silent — users got spammed by every small
-//! deploy. A notice goes out only when the integer major version increases
-//! (2.x → 3.0), carrying `PATCH_NOTES.md` as one accumulated changelog.
+//! Called once at startup, after Telegram connectivity is confirmed. Patch
+//! releases are intentionally silent — users should not be spammed by hotfix
+//! deploys. A notice goes out when the major or minor version increases
+//! (4.0 → 4.1, 4.1 → 4.2, 4.x → 5.0), carrying the newest block of
+//! `PATCH_NOTES.md`.
 //! The `announced_version` row in `meta` remembers the last announced build,
 //! so a restart never messages anyone twice. Delivery is best-effort: one
 //! blocked/unreachable user cannot stop the rest.
@@ -24,7 +25,12 @@ const SEND_DELAY: Duration = Duration::from_millis(80);
 /// 4096-char limit (announce PMs failed with "message is too long").
 /// Shared with `/changelog`, which has the same size problem.
 pub(crate) fn first_release_block(notes: &str) -> String {
-    let first = notes.split("\n\n").next().unwrap_or(notes).trim();
+    let normalized = notes.replace("\r\n", "\n");
+    let first = normalized
+        .split("\n\n")
+        .next()
+        .unwrap_or(&normalized)
+        .trim();
     if first.chars().count() <= 3900 {
         return first.to_owned();
     }
@@ -33,19 +39,23 @@ pub(crate) fn first_release_block(notes: &str) -> String {
     cut
 }
 
-fn major_of(version: &str) -> Option<u64> {
-    version.trim().split('.').next()?.parse::<u64>().ok()
+fn major_minor_of(version: &str) -> Option<(u64, u64)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor))
 }
 
-/// One notice per major version. `None` means a fresh installation, which gets
-/// the current major's notes once. A rollback never re-announces.
+/// One notice per major or minor version bump. `None` means a fresh
+/// installation, which gets the current release's notes once. Patch releases
+/// and rollbacks never re-announce.
 fn notice_due(current: &str, announced: Option<&str>) -> bool {
-    let Some(current_major) = major_of(current) else {
+    let Some(current_mm) = major_minor_of(current) else {
         return false;
     };
-    match announced.and_then(major_of) {
+    match announced.and_then(major_minor_of) {
         None => true,
-        Some(previous_major) => current_major > previous_major,
+        Some(previous_mm) => current_mm > previous_mm,
     }
 }
 
@@ -130,23 +140,28 @@ mod tests {
     }
 
     #[test]
-    fn parses_major_component() {
-        assert_eq!(major_of("2.5.1"), Some(2));
-        assert_eq!(major_of("3.0.0"), Some(3));
-        assert_eq!(major_of("10.1"), Some(10));
-        assert_eq!(major_of("garbage"), None);
+    fn parses_major_minor_components() {
+        assert_eq!(major_minor_of("2.5.1"), Some((2, 5)));
+        assert_eq!(major_minor_of("4.1.0"), Some((4, 1)));
+        assert_eq!(major_minor_of("10.1"), Some((10, 1)));
+        assert_eq!(major_minor_of("3"), None);
+        assert_eq!(major_minor_of("garbage"), None);
     }
 
     #[test]
-    fn announces_only_major_bumps() {
-        assert!(notice_due("2.5.1", None), "fresh install gets one notice");
-        assert!(!notice_due("2.6.0", Some("2.5.1")), "minor is silent");
-        assert!(!notice_due("2.5.2", Some("2.5.1")), "patch is silent");
-        assert!(notice_due("3.0.0", Some("2.5.1")), "major bump announces");
+    fn announces_major_and_minor_bumps_only() {
+        assert!(notice_due("4.1.0", None), "fresh install gets one notice");
+        assert!(notice_due("4.1.0", Some("4.0.0")), "minor bump announces");
+        assert!(!notice_due("4.1.1", Some("4.1.0")), "patch is silent");
         assert!(
-            !notice_due("2.6.0", Some("3.0.0")),
+            !notice_due("4.1.0", Some("4.1.0")),
+            "same version is silent"
+        );
+        assert!(notice_due("5.0.0", Some("4.1.0")), "major bump announces");
+        assert!(
+            !notice_due("4.0.0", Some("4.1.0")),
             "rollback must not announce"
         );
-        assert!(!notice_due("bad", Some("2.5.1")));
+        assert!(!notice_due("bad", Some("4.0.0")));
     }
 }

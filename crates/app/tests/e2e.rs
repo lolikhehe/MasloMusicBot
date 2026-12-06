@@ -542,7 +542,7 @@ async fn convert_normalize_and_group_mode_gate() {
     );
 
     let group_id = -60_000_000 - (std::process::id() as i64 % 100_000);
-    let group_help = |update_id: u64| -> Value {
+    let group_msg = |update_id: u64, text: &str| -> Value {
         serde_json::json!({
             "update_id": update_id,
             "message": {
@@ -550,21 +550,42 @@ async fn convert_normalize_and_group_mode_gate() {
                 "date": 1_700_000_000u64,
                 "chat": {"id": group_id, "type": "group", "title": "Test group"},
                 "from": {"id": 901, "is_bot": false, "first_name": "Tester", "language_code": "en"},
-                "text": "/me"
+                "text": text
             }
         })
     };
 
+    // Seed a cached track so we can verify automatic link handling in an
+    // enabled group without hitting external YouTube servers.
+    let auto_key = providers::key_from_input("https://youtu.be/e2e_grp_auto");
+    let auto_track = common_domain_track(&auto_key);
+    db.put_track(&auto_track, 192, Some(1_234_567), None, None)
+        .await
+        .expect("put cached group auto track");
+
+    // Plain non-command chatter AND music links in a disabled group (e.g., when
+    // the bot is an admin in a channel-linked discussion chat) must be ignored
+    // silently, followed by `/me` which is rejected until `/groupmode on`.
     let before = messages(&bot.api).len();
-    bot.api
-        .shared
-        .updates
-        .lock()
-        .expect("updates")
-        .push_back(group_help(910));
+    {
+        let mut updates = bot.api.shared.updates.lock().expect("updates");
+        updates.push_back(group_msg(908, "just normal chat chatter"));
+        updates.push_back(group_msg(909, "https://youtu.be/e2e_grp_auto"));
+        updates.push_back(group_msg(910, "/me"));
+    }
     wait_until(10_000, || async { messages(&bot.api).len() > before })
         .await
         .expect("group message was not answered");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        messages(&bot.api).len(),
+        before + 1,
+        "plain group chatter and links in disabled group must not trigger replies"
+    );
+    assert!(
+        bot.api.shared.audios.lock().expect("audios").is_empty(),
+        "disabled group must not send audio for pasted music links"
+    );
     let last = messages(&bot.api).last().expect("answer")["text"]
         .as_str()
         .unwrap_or("")
@@ -578,22 +599,46 @@ async fn convert_normalize_and_group_mode_gate() {
         .await
         .expect("enable group");
     let before = messages(&bot.api).len();
-    bot.api
-        .shared
-        .updates
-        .lock()
-        .expect("updates")
-        .push_back(group_help(911));
-    wait_until(10_000, || async { messages(&bot.api).len() > before })
-        .await
-        .expect("enabled group was not answered");
-    let last = messages(&bot.api).last().expect("answer")["text"]
-        .as_str()
-        .unwrap_or("")
-        .to_owned();
+    {
+        let mut updates = bot.api.shared.updates.lock().expect("updates");
+        updates.push_back(group_msg(911, "still normal chat chatter"));
+        updates.push_back(group_msg(912, "check https://example.com/news"));
+        updates.push_back(group_msg(913, "/me@other_bot"));
+        updates.push_back(group_msg(914, "/me"));
+        updates.push_back(group_msg(915, "/trk"));
+        updates.push_back(group_msg(916, "listen to https://youtu.be/e2e_grp_auto"));
+    }
+    wait_until(10_000, || async {
+        messages(&bot.api).len() >= before + 2
+            && !bot.api.shared.audios.lock().expect("audios").is_empty()
+    })
+    .await
+    .expect("enabled group did not answer /me, /trk, and auto-link");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let recent_msgs = messages(&bot.api)[before..].to_vec();
+    assert_eq!(
+        recent_msgs.len(),
+        2,
+        "only /me and /trk should send text replies in an enabled group: {recent_msgs:?}"
+    );
+    assert_eq!(
+        bot.api.shared.audios.lock().expect("audios").len(),
+        1,
+        "music link in enabled group must automatically send the track audio"
+    );
+    let recent: Vec<String> = messages(&bot.api)[before..]
+        .iter()
+        .filter_map(|m| m["text"].as_str().map(str::to_owned))
+        .collect();
     assert!(
-        last.contains("Your stats") || last.contains("Ваша статистика"),
-        "enabled group must get /me stats: {last}"
+        recent
+            .iter()
+            .any(|t| t.contains("Your stats") || t.contains("Ваша статистика")),
+        "enabled group must get /me stats: {recent:?}"
+    );
+    assert!(
+        recent.iter().any(|t| t.contains("/trk")),
+        "bare /trk must show usage in enabled group: {recent:?}"
     );
 }
 
