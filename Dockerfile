@@ -23,7 +23,7 @@ RUN cargo build --release --locked --package app --bin music-bot --bin music-bot
 
 # ---------- ytdlprs (Rust yt-dlp replacement) ----------
 FROM lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm AS ytdlprs-builder
-ARG YTDLPRS_REV=65a75931a9cbde61ea5c387f4a1ba2d028889e1c
+ARG YTDLPRS_REV=69315ff582b4b4568de4c90f3cb22b790ab204ce
 WORKDIR /ytdlprs
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
