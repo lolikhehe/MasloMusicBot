@@ -1,0 +1,147 @@
+name: Update ytdlprs
+
+on:
+  repository_dispatch:
+    types: [ytdlprs-updated]
+  schedule:
+    # Daily fallback check at 04:00 UTC (works without any PAT secret)
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: "Specific ytdlprs commit SHA (40 hex chars; leave empty for latest)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-ytdlprs
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Bump YTDLPRS_REV in Dockerfile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout MasloMusicBot main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 20
+
+      - name: Resolve target ytdlprs revision
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REV: ${{ inputs.rev }}
+          DISPATCH_SHA: ${{ github.event.client_payload.sha }}
+          UPSTREAM_REPO: lolikhehe/yt-dlprs-maslo
+        run: |
+          set -euo pipefail
+
+          gh_api_get() {
+            local url="$1"
+            local out
+            if out=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$url" 2>/dev/null); then
+              printf '%s' "$out"
+            else
+              curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "$url"
+            fi
+          }
+
+          if [ -n "$INPUT_REV" ]; then
+            TARGET_SHA="$INPUT_REV"
+          elif [ -n "$DISPATCH_SHA" ]; then
+            TARGET_SHA="$DISPATCH_SHA"
+          else
+            DEFAULT_BRANCH=$(gh_api_get "https://api.github.com/repos/${UPSTREAM_REPO}" | jq -er '.default_branch')
+            TARGET_SHA=$(gh_api_get "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${DEFAULT_BRANCH}" | jq -er '.sha')
+          fi
+
+          if ! printf '%s' "$TARGET_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Invalid target SHA: '${TARGET_SHA}' (expected 40 lowercase hex chars)"
+            exit 1
+          fi
+
+          CURRENT_SHA=$(sed -nE 's/^ARG YTDLPRS_REV=([0-9a-f]{40})$/\1/p' Dockerfile | head -n1)
+          if [ -z "$CURRENT_SHA" ]; then
+            echo "::error::Could not find 'ARG YTDLPRS_REV=<40-hex-sha>' in Dockerfile"
+            exit 1
+          fi
+
+          echo "Current YTDLPRS_REV: ${CURRENT_SHA}"
+          echo "Target  YTDLPRS_REV: ${TARGET_SHA}"
+
+          if [ "$CURRENT_SHA" = "$TARGET_SHA" ]; then
+            echo "Dockerfile is already up to date."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # On scheduled runs, avoid bumping to an upstream commit whose CI is failing or still running.
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            CHECK_RUNS=$(gh_api_get "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${TARGET_SHA}/check-runs")
+            TOTAL_CHECKS=$(printf '%s' "$CHECK_RUNS" | jq -r '.total_count // 0')
+            if [ "$TOTAL_CHECKS" -gt 0 ]; then
+              BAD_CHECKS=$(printf '%s' "$CHECK_RUNS" | jq -r '
+                [.check_runs[]
+                  | select(.status != "completed"
+                      or (.conclusion != "success" and .conclusion != "neutral" and .conclusion != "skipped"))]
+                | length')
+              if [ "$BAD_CHECKS" -gt 0 ]; then
+                echo "::notice::Upstream commit ${TARGET_SHA} has ${BAD_CHECKS} incomplete or non-passing check(s); deferring update."
+                echo "changed=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+
+          # Verify that the source archive referenced by Dockerfile is downloadable.
+          curl -fsSLI -o /dev/null "https://github.com/${UPSTREAM_REPO}/archive/${TARGET_SHA}.tar.gz"
+
+          echo "old_sha=${CURRENT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "new_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Update Dockerfile and push to main
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          OLD_SHA: ${{ steps.resolve.outputs.old_sha }}
+          NEW_SHA: ${{ steps.resolve.outputs.new_sha }}
+          UPSTREAM_REPO: lolikhehe/yt-dlprs-maslo
+        run: |
+          set -euo pipefail
+
+          sed -i -E "s|^ARG YTDLPRS_REV=.*$|ARG YTDLPRS_REV=${NEW_SHA}|" Dockerfile
+
+          if git diff --quiet -- Dockerfile; then
+            echo "No changes in Dockerfile after sed; exiting."
+            exit 0
+          fi
+
+          git diff -- Dockerfile
+
+          OLD_SHORT="${OLD_SHA:0:9}"
+          NEW_SHORT="${NEW_SHA:0:9}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Dockerfile
+          git commit \
+            -m "chore(deps): bump ytdlprs to ${NEW_SHORT}" \
+            -m "Update YTDLPRS_REV in Dockerfile from ${OLD_SHORT} to ${NEW_SHORT}." \
+            -m "Upstream commit: https://github.com/${UPSTREAM_REPO}/commit/${NEW_SHA}"
+
+          git pull --rebase origin main
+          git push origin main
