@@ -488,8 +488,9 @@ pub fn clean_genres(tags: Vec<String>, max: usize) -> Vec<String> {
 }
 
 /// What ytdlprs should be pointed at. URLs are validated by the provider layer;
-/// `Search` is passed as a `ytsearch1:` pseudo-URL, `SoundCloudSearch` as
-/// `scsearch1:` — the alternative-source fallback uses it when YouTube refuses.
+/// `Search` is passed as a `ytsearch5:` pseudo-URL, `SoundCloudSearch` as
+/// `scsearch5:` (paired with `--max-downloads 1 --ignore-errors` so an
+/// age-gated, DRM-only, or unavailable top hit rolls onto the next candidate).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadTarget {
     Url(String),
@@ -501,9 +502,13 @@ impl DownloadTarget {
     pub fn ytdlp_argument(&self) -> String {
         match self {
             Self::Url(url) => url.clone(),
-            Self::Search(query) => format!("ytsearch1:{query}"),
-            Self::SoundCloudSearch(query) => format!("scsearch1:{query}"),
+            Self::Search(query) => format!("ytsearch5:{query}"),
+            Self::SoundCloudSearch(query) => format!("scsearch5:{query}"),
         }
+    }
+
+    pub fn is_search(&self) -> bool {
+        matches!(self, Self::Search(_) | Self::SoundCloudSearch(_))
     }
 }
 

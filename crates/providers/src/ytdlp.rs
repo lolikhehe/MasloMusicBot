@@ -268,6 +268,7 @@ impl YtDlp {
             "bestaudio[ext=m4a]/bestaudio/best"
         };
         let output_template = dir.join("audio.%(ext)s");
+        let is_search = target.is_search();
         let target_arg = target.ytdlp_argument();
         let max_bytes_arg = max_bytes.to_string();
         let fragments_arg = self.concurrent_fragments.to_string();
@@ -295,6 +296,11 @@ impl YtDlp {
             "--print",
             "after_move:filepath",
         ];
+        if is_search {
+            args.push("--max-downloads");
+            args.push("1");
+            args.push("--ignore-errors");
+        }
         self.push_auth_args(&mut args);
         args.push("--");
         args.push(target);
@@ -855,7 +861,10 @@ fn classify_failure(stderr: &str, timeout: Duration) -> DownloadError {
         || lower.contains("no video formats")
     {
         DownloadError::NotFound
-    } else if lower.contains("drm protected") {
+    } else if lower.contains("drm protected")
+        || lower.contains("drm-encrypted")
+        || lower.contains("sample-aes")
+    {
         // The catalog has the track but refuses to serve it without a DRM
         // bypass; the bot's policy is to report, not to circumvent.
         DownloadError::NotFound
