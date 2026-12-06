@@ -73,6 +73,13 @@ RUN apt-get update \
  && cp "/tmp/chromaprint-fpcalc-${CHROMAPRINT_VERSION}-linux-x86_64/fpcalc" /opt/ffmpeg/bin/fpcalc \
  && chmod 755 /opt/ffmpeg/bin/fpcalc
 
+# ---------- Local Telegram Bot API bundle (for 2-service clouds) ----------
+FROM aiogram/telegram-bot-api:latest AS botapi-bundle
+RUN mkdir -p /opt/botapi \
+ && cp -L /usr/local/bin/telegram-bot-api /lib/ld-musl-x86_64.so.1 \
+      /usr/lib/libssl.so.3 /usr/lib/libcrypto.so.3 /usr/lib/libz.so.1 \
+      /usr/lib/libstdc++.so.6 /usr/lib/libgcc_s.so.1 /opt/botapi/
+
 # ---------- Runtime ----------
 FROM debian:bookworm-slim
 
@@ -85,9 +92,35 @@ WORKDIR /app
 COPY --from=ffmpeg-builder /opt/ffmpeg/bin/ffmpeg /usr/bin/ffmpeg
 COPY --from=ffmpeg-builder /opt/ffmpeg/bin/fpcalc /usr/local/bin/fpcalc
 COPY --from=ytdlprs-builder /ytdlprs/target/release/ytdlprs /usr/local/bin/ytdlprs
+COPY --from=botapi-bundle /opt/botapi /opt/botapi
 COPY --from=builder /app/target/release/music-bot /usr/local/bin/music-bot
 COPY --from=builder /app/target/release/music-bot-worker /usr/local/bin/music-bot-worker
-RUN mkdir -p /data && chown -R bot:bot /data
+RUN mkdir -p /data /var/lib/telegram-bot-api \
+ && chown -R bot:bot /data /var/lib/telegram-bot-api \
+ && printf '%s\n' \
+    '#!/bin/sh' \
+    'set -eu' \
+    'if [ "${EMBEDDED_BOT_API:-}" != "1" ]; then' \
+    '  exec /usr/local/bin/music-bot "$@"' \
+    'fi' \
+    'mkdir -p /var/lib/telegram-bot-api /tmp/telegram-bot-api' \
+    '/opt/botapi/ld-musl-x86_64.so.1 --library-path /opt/botapi \' \
+    '  /opt/botapi/telegram-bot-api \' \
+    '  --local \' \
+    '  --http-port="${TELEGRAM_HTTP_PORT:-8081}" \' \
+    '  --dir=/var/lib/telegram-bot-api \' \
+    '  --temp-dir=/tmp/telegram-bot-api &' \
+    'API_PID=$!' \
+    '/usr/local/bin/music-bot "$@" &' \
+    'BOT_PID=$!' \
+    'trap '\''kill -TERM "$BOT_PID" "$API_PID" 2>/dev/null || true'\'' INT TERM' \
+    'wait "$BOT_PID"' \
+    'RC=$?' \
+    'kill -TERM "$API_PID" 2>/dev/null || true' \
+    'wait "$API_PID" 2>/dev/null || true' \
+    'exit "$RC"' \
+    > /usr/local/bin/music-bot-entrypoint \
+ && chmod 755 /usr/local/bin/music-bot-entrypoint
 
 # Image default is intentionally NOT a working credential: compose/.env must
 # supply DATABASE_URL with the real password.
@@ -105,4 +138,4 @@ VOLUME ["/data"]
 EXPOSE 9090 8080
 
 USER bot
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/music-bot"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/music-bot-entrypoint"]
