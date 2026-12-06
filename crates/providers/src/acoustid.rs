@@ -32,13 +32,13 @@ pub struct AcoustId {
 }
 
 impl AcoustId {
-    /// Built from the operator's AcoustID API key, like the other metadata
-    /// clients (`LastFmClient::new`).
-    pub fn new(api_key: String) -> Self {
-        Self {
+    /// Built from the operator's AcoustID API key, like the other optional
+    /// clients.
+    pub fn new(api_key: String) -> Result<Self, reqwest::Error> {
+        Ok(Self {
             api_key,
-            client: crate::http::client(Duration::from_secs(10)).unwrap_or_default(),
-        }
+            client: crate::http::client(Duration::from_secs(10))?,
+        })
     }
 
     /// Recognize a local audio file. Runs `fpcalc` as a subprocess, then
@@ -52,7 +52,7 @@ impl AcoustId {
         // POST form: a fingerprint is 8-15k chars, which many proxies reject
         // as an over-long GET URL (HTTP 414). Keep the same params in the body.
         let form = lookup_form(&self.api_key, &duration_str, &fingerprint);
-        let body = self
+        let response = self
             .client
             .post(LOOKUP_URL)
             .form(&form)
@@ -60,11 +60,13 @@ impl AcoustId {
             .await
             .map_err(map_reqwest)?
             .error_for_status()
-            .map_err(map_reqwest)?
-            .text()
-            .await
             .map_err(map_reqwest)?;
-        parse_lookup(&body)
+        let bytes = crate::http::read_bounded(response, 512 * 1024)
+            .await
+            .map_err(|err| DownloadError::SourceUnavailable(format!("acoustid: {err}")))?;
+        let body = std::str::from_utf8(&bytes)
+            .map_err(|_| DownloadError::SourceUnavailable("acoustid: non-utf8 response".into()))?;
+        parse_lookup(body)
     }
 }
 

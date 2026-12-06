@@ -1,4 +1,4 @@
-//! Thin async wrapper around the yt-dlp process. Commands are built as argv
+//! Thin async wrapper around the ytdlprs process. Commands are built as argv
 //! arrays (never through a shell) and every invocation has a hard timeout.
 
 use crate::url::{ParsedInput, parse_input};
@@ -23,9 +23,11 @@ pub struct YtDlp {
     ffmpeg: String,
     metadata_timeout: Duration,
     download_timeout: Duration,
-    /// Metadata/search calls spawn a PyInstaller process per cache miss; a
-    /// small dedicated semaphore keeps an inline-cache stampede bounded
-    /// without throttling full downloads (those use the downloader semaphore).
+    concurrent_fragments: u8,
+    ffmpeg_threads: u8,
+    /// Metadata/search calls spawn a ytdlprs probe per cache miss; a small
+    /// dedicated semaphore keeps an inline-cache stampede bounded without
+    /// throttling full downloads (those use the downloader semaphore).
     metadata_semaphore: Arc<Semaphore>,
 }
 
@@ -48,10 +50,9 @@ impl YtDlp {
             ffmpeg: config.ffmpeg_path.clone(),
             metadata_timeout: config.metadata_timeout,
             download_timeout: config.download_timeout,
-            // Search commands and inline-search share these permits; inline
-            // typing burns fresh cache misses, so leave headroom (24 cores,
-            // short I/O-bound probes) to avoid starving command searches.
-            metadata_semaphore: Arc::new(Semaphore::new(8)),
+            concurrent_fragments: config.ytdlp_concurrent_fragments,
+            ffmpeg_threads: config.ffmpeg_threads,
+            metadata_semaphore: Arc::new(Semaphore::new(config.ytdlp_metadata_concurrency)),
         }
     }
 
@@ -120,7 +121,7 @@ impl YtDlp {
         }
 
         let info: Info = serde_json::from_slice(&output.stdout).map_err(|error| {
-            DownloadError::SourceUnavailable(format!("invalid yt-dlp JSON: {error}"))
+            DownloadError::SourceUnavailable(format!("invalid ytdlprs JSON: {error}"))
         })?;
         let entries = info.entries.unwrap_or_default();
         let mut seen = HashSet::new();
@@ -161,7 +162,7 @@ impl YtDlp {
             ));
         }
         let info: Info = serde_json::from_slice(&output.stdout).map_err(|error| {
-            DownloadError::SourceUnavailable(format!("invalid yt-dlp JSON: {error}"))
+            DownloadError::SourceUnavailable(format!("invalid ytdlprs JSON: {error}"))
         })?;
         if info.title.as_deref().unwrap_or_default().trim().is_empty() {
             return Err(DownloadError::NotFound);
@@ -208,7 +209,7 @@ impl YtDlp {
             ));
         }
         let info: Info = serde_json::from_slice(&output.stdout).map_err(|error| {
-            DownloadError::SourceUnavailable(format!("invalid yt-dlp JSON: {error}"))
+            DownloadError::SourceUnavailable(format!("invalid ytdlprs JSON: {error}"))
         })?;
         let title = info
             .title
@@ -253,12 +254,15 @@ impl YtDlp {
         let format_selector = if lossless {
             "bestaudio[acodec=flac]/bestaudio/best"
         } else {
-            "bestaudio[ext=m4a]/bestaudio"
+            "bestaudio[ext=m4a]/bestaudio/best"
         };
-        let audio_format = if lossless { "flac" } else { "m4a" };
         let output_template = dir.join("audio.%(ext)s");
         let target_arg = target.ytdlp_argument();
-        let mut args: Vec<&str> = vec![
+        let max_bytes_arg = max_bytes.to_string();
+        let fragments_arg = self.concurrent_fragments.to_string();
+        let output_template_str = output_template.to_string_lossy();
+        let target = &target_arg;
+        let args: Vec<&str> = vec![
             "--ignore-config",
             "--no-playlist",
             "--no-warnings",
@@ -266,22 +270,8 @@ impl YtDlp {
             "--no-part",
             "-f",
             format_selector,
-            "--extract-audio",
-            "--audio-format",
-            audio_format,
-        ];
-        let quality_arg;
-        if !lossless {
-            quality_arg = format!("{}K", quality.clamp(64, 320));
-            args.extend(["--audio-quality", quality_arg.as_str()]);
-        }
-        let max_bytes_arg = max_bytes.to_string();
-        let output_template_str = output_template.to_string_lossy();
-        let ffmpeg_location = &self.ffmpeg;
-        let target = &target_arg;
-        args.extend([
             "-N",
-            "4",
+            fragments_arg.as_str(),
             "--socket-timeout",
             "15",
             "--retries",
@@ -289,15 +279,13 @@ impl YtDlp {
             "--max-filesize",
             max_bytes_arg.as_str(),
             "--write-info-json",
-            "--ffmpeg-location",
-            ffmpeg_location,
             "--output",
             &output_template_str,
             "--print",
             "after_move:filepath",
             "--",
             target,
-        ]);
+        ];
         let output = self.run(&args, self.download_timeout).await?;
         let printed_path = stdout_last_line(&output.stdout);
 
@@ -308,32 +296,33 @@ impl YtDlp {
             ));
         }
 
-        // Prefer the path yt-dlp printed via --print after_move:filepath; the
-        // directory scan is the fallback for unexpected yt-dlp versions.
-        let (audio_path, info_path) = match printed_path
-            .as_deref()
-            .filter(|path| Path::new(path).is_file())
-        {
-            Some(path) => {
-                let audio = PathBuf::from(path);
-                let info_path = find_info_only(&audio);
-                (audio, info_path)
+        // Prefer the path ytdlprs printed via --print after_move:filepath; the
+        // directory scan is the fallback for unexpected versions.
+        let printed_is_file = match printed_path.as_deref() {
+            Some(path) => tokio::fs::metadata(path)
+                .await
+                .is_ok_and(|meta| meta.is_file()),
+            None => false,
+        };
+        let (audio_path, info_path) = if printed_is_file {
+            let path = printed_path.as_deref().expect("checked");
+            let audio = PathBuf::from(path);
+            let info_path = find_info_only(&audio).await;
+            (audio, info_path)
+        } else {
+            // With the bot's flags a zero-result search exits completely
+            // silently: no log lines at all, and the only artifact is a
+            // playlist-stub info json with `playlist_count: 0`. Surface it
+            // as NotFound so the user sees "track not found" and the
+            // catalog fallback chain runs, instead of the misleading
+            // "downloaded but not prepared" Audio error.
+            if search_stub(dir).await {
+                return Err(DownloadError::NotFound);
             }
-            None => {
-                // With the bot's flags a zero-result search exits completely
-                // silently: no log lines at all, and the only artifact is a
-                // playlist-stub info json with `playlist_count: 0`. Surface it
-                // as NotFound so the user sees "track not found" and the
-                // catalog fallback chain runs, instead of the misleading
-                // "downloaded but not prepared" Audio error.
-                if search_stub(dir).await {
-                    return Err(DownloadError::NotFound);
-                }
-                find_output(dir).await?
-            }
+            find_output(dir).await?
         };
         let info = read_info(&info_path).await?;
-        let meta = info.as_ref().map(Info::clone_meta).unwrap_or_default();
+        let meta = info.map(Info::into_meta).unwrap_or_default();
 
         if let Some(duration) = meta.duration_secs
             && u64::from(duration) > max_duration_secs
@@ -343,6 +332,16 @@ impl YtDlp {
                 actual: u64::from(duration),
             });
         }
+
+        let ext = audio_path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        let audio_path = if needs_transcode(ext, quality) {
+            self.transcode_audio(&audio_path, dir, quality).await?
+        } else {
+            audio_path
+        };
 
         let actual_bytes = tokio::fs::metadata(&audio_path).await?.len();
         if actual_bytes > max_bytes {
@@ -355,7 +354,81 @@ impl YtDlp {
         Ok(DownloadedAudio { audio_path, meta })
     }
 
-    /// Metadata/search path: bound the number of concurrent yt-dlp probe
+    async fn transcode_audio(
+        &self,
+        src: &Path,
+        dir: &Path,
+        quality: u32,
+    ) -> Result<PathBuf, DownloadError> {
+        let lossless = quality == 0;
+        let target = dir.join(if lossless {
+            "audio.converted.flac"
+        } else {
+            "audio.converted.m4a"
+        });
+        let threads_arg = self.ffmpeg_threads.max(1).to_string();
+        let mut command = Command::new(&self.ffmpeg);
+        command
+            .env("MALLOC_ARENA_MAX", "2")
+            .args([
+                "-nostdin",
+                "-y",
+                "-loglevel",
+                "error",
+                "-threads",
+                &threads_arg,
+                "-i",
+            ])
+            .arg(src)
+            .arg("-vn");
+        let bitrate_arg;
+        if lossless {
+            command.args(["-c:a", "flac"]);
+        } else {
+            bitrate_arg = format!("{}k", quality.clamp(64, 320));
+            command.args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                &bitrate_arg,
+                "-movflags",
+                "+faststart",
+            ]);
+        }
+        command
+            .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = tokio::time::timeout(self.download_timeout, command.output())
+            .await
+            .map_err(|_| {
+                DownloadError::Audio(format!(
+                    "ffmpeg transcode timed out after {}s",
+                    self.download_timeout.as_secs()
+                ))
+            })?
+            .map_err(|error| DownloadError::Audio(format!("cannot start ffmpeg: {error}")))?;
+
+        if !output.status.success()
+            || !tokio::fs::metadata(&target)
+                .await
+                .is_ok_and(|meta| meta.len() > 0)
+        {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(DownloadError::Audio(format!(
+                "ffmpeg transcode failed: {}",
+                trim_log(&stderr)
+            )));
+        }
+
+        let _ = tokio::fs::remove_file(src).await;
+        Ok(target)
+    }
+
+    /// Metadata/search path: bound the number of concurrent ytdlprs probe
     /// processes. Full downloads deliberately bypass this semaphore (they are
     /// already bounded by the downloader's semaphore).
     async fn run_metadata(
@@ -363,14 +436,21 @@ impl YtDlp {
         args: &[&str],
         timeout: Duration,
     ) -> Result<std::process::Output, DownloadError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         // The semaphore queue is bounded too: a stalled batch of probes can't
         // hold a caller forever. The wording deliberately avoids the "timed
         // out"/"timeout" words that manager.rs uses to classify retries.
-        let _permit = tokio::time::timeout(timeout, self.metadata_semaphore.acquire())
+        let _permit = tokio::time::timeout_at(deadline, self.metadata_semaphore.acquire())
             .await
             .map_err(|_| DownloadError::SourceUnavailable(queue_timeout_message(timeout)))?
             .map_err(|_| DownloadError::Internal("metadata semaphore closed".to_owned()))?;
-        self.run(args, timeout).await
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(DownloadError::SourceUnavailable(queue_timeout_message(
+                timeout,
+            )));
+        }
+        self.run(args, remaining).await
     }
 
     async fn run(
@@ -378,10 +458,11 @@ impl YtDlp {
         args: &[&str],
         timeout: Duration,
     ) -> Result<std::process::Output, DownloadError> {
-        debug!(binary = %self.binary, ?args, "running yt-dlp");
+        debug!(binary = %self.binary, ?args, "running ytdlprs");
         let mut command = Command::new(&self.binary);
         command
             .args(args)
+            .env("MALLOC_ARENA_MAX", "2")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -390,16 +471,16 @@ impl YtDlp {
             .await
             .map_err(|_| {
                 DownloadError::SourceUnavailable(format!(
-                    "yt-dlp timed out after {}s",
+                    "ytdlprs timed out after {}s",
                     timeout.as_secs()
                 ))
             })?
             .map_err(|error| {
-                DownloadError::SourceUnavailable(format!("cannot start yt-dlp: {error}"))
+                DownloadError::SourceUnavailable(format!("cannot start ytdlprs: {error}"))
             })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!(status = %output.status, stderr = %trim_log(&stderr), "yt-dlp failed");
+            warn!(status = %output.status, stderr = %trim_log(&stderr), "ytdlprs failed");
         }
         Ok(output)
     }
@@ -442,22 +523,14 @@ struct Info {
 
 impl Info {
     fn into_meta(self) -> TrackMeta {
-        let title = self
-            .track
-            .clone()
-            .or_else(|| self.title.clone())
-            .unwrap_or_default();
+        let title = self.track.or(self.title).unwrap_or_default();
         let performer = self
             .artist
-            .clone()
-            .or_else(|| self.creator.clone())
-            .or_else(|| self.channel.clone())
-            .or_else(|| self.uploader.clone())
+            .or(self.creator)
+            .or(self.channel)
+            .or(self.uploader)
             .filter(|value| !value.trim().is_empty());
-        let thumbnail_url = self
-            .thumbnail
-            .clone()
-            .or_else(|| best_thumbnail(&self.thumbnails));
+        let thumbnail_url = self.thumbnail.or_else(|| best_thumbnail(self.thumbnails));
         let genres: Vec<String> = self
             .genres
             .unwrap_or_default()
@@ -475,10 +548,6 @@ impl Info {
             genres,
         }
     }
-
-    fn clone_meta(&self) -> TrackMeta {
-        self.clone().into_meta()
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -491,16 +560,16 @@ struct Thumbnail {
     height: Option<u32>,
 }
 
-fn best_thumbnail(thumbnails: &[Thumbnail]) -> Option<String> {
+fn best_thumbnail(thumbnails: Vec<Thumbnail>) -> Option<String> {
     thumbnails
-        .iter()
+        .into_iter()
         .max_by_key(|thumbnail| {
             thumbnail
                 .width
                 .unwrap_or(0)
                 .saturating_mul(thumbnail.height.unwrap_or(0))
         })
-        .map(|thumbnail| thumbnail.url.clone())
+        .map(|thumbnail| thumbnail.url)
 }
 
 fn duration_secs(duration: Option<f64>) -> Option<u32> {
@@ -509,14 +578,14 @@ fn duration_secs(duration: Option<f64>) -> Option<u32> {
         .map(|value| value.round() as u32)
 }
 
-fn search_result_from_entry(entry: Info, provider: Provider) -> Option<SearchResult> {
+fn search_result_from_entry(mut entry: Info, provider: Provider) -> Option<SearchResult> {
     let key_prefix = provider.as_str();
     let source_url = entry
         .webpage_url
-        .clone()
-        .or_else(|| entry.url.clone().filter(|url| url.starts_with("http")))
+        .take()
+        .or_else(|| entry.url.take().filter(|url| url.starts_with("http")))
         .or_else(|| {
-            entry.id.clone().map(|id| match provider {
+            entry.id.take().map(|id| match provider {
                 Provider::SoundCloud => format!("https://soundcloud.com/tracks/{id}"),
                 _ => format!("https://www.youtube.com/watch?v={id}"),
             })
@@ -541,15 +610,19 @@ fn search_result_from_entry(entry: Info, provider: Provider) -> Option<SearchRes
     })
 }
 
-fn album_track_from_entry(entry: Info, provider: Provider, album: &str) -> Option<TrackRequest> {
+fn album_track_from_entry(
+    mut entry: Info,
+    provider: Provider,
+    album: &str,
+) -> Option<TrackRequest> {
     let source_url = entry
         .webpage_url
-        .clone()
-        .or_else(|| entry.url.clone())
+        .take()
+        .or_else(|| entry.url.take())
         .or_else(|| {
             entry
                 .id
-                .clone()
+                .take()
                 .map(|id| format!("https://www.youtube.com/watch?v={id}"))
         })?;
     if !source_url.starts_with("http") {
@@ -583,9 +656,12 @@ fn album_track_from_entry(entry: Info, provider: Provider, album: &str) -> Optio
 /// The printed audio path is known: use its `.info.json` *sibling*. A plain
 /// directory scan can pick up a stale stub from an earlier run and report the
 /// wrong metadata (or defeat zero-result miss-detection).
-fn find_info_only(audio_path: &Path) -> Option<PathBuf> {
+async fn find_info_only(audio_path: &Path) -> Option<PathBuf> {
     let sibling = audio_path.with_extension("info.json");
-    sibling.is_file().then_some(sibling)
+    tokio::fs::metadata(&sibling)
+        .await
+        .is_ok_and(|meta| meta.is_file())
+        .then_some(sibling)
 }
 
 /// No printed audio exists in the silent-search case, so a directory scan is
@@ -616,14 +692,15 @@ fn stdout_last_line(stdout: &[u8]) -> Option<String> {
 /// Detect yt-dlp's silent zero-result search exit: with `--no-warnings
 /// --no-progress` it prints nothing at all, exits 0, and leaves a playlist
 /// stub (`playlist_count: 0`) instead of a track info json.
+#[cfg(test)]
 fn is_zero_count_stub(data: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(data)
+    #[derive(Deserialize)]
+    struct StubInfo {
+        playlist_count: Option<i64>,
+    }
+    serde_json::from_slice::<StubInfo>(data)
         .ok()
-        .and_then(|value| {
-            value
-                .get("playlist_count")
-                .and_then(serde_json::Value::as_i64)
-        })
+        .and_then(|stub| stub.playlist_count)
         .is_some_and(|count| count == 0)
 }
 
@@ -631,10 +708,29 @@ async fn search_stub(dir: &Path) -> bool {
     let Some(info) = find_stub_info(dir).await else {
         return false;
     };
-    let Ok(data) = tokio::fs::read(&info).await else {
-        return false;
-    };
-    is_zero_count_stub(&data)
+    tokio::task::spawn_blocking(move || {
+        let Ok(file) = std::fs::File::open(&info) else {
+            return false;
+        };
+        #[derive(Deserialize)]
+        struct StubInfo {
+            playlist_count: Option<i64>,
+        }
+        serde_json::from_reader::<_, StubInfo>(std::io::BufReader::new(file))
+            .ok()
+            .and_then(|stub| stub.playlist_count)
+            .is_some_and(|count| count == 0)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn needs_transcode(ext: &str, quality: u32) -> bool {
+    if quality == 0 {
+        !ext.eq_ignore_ascii_case("flac")
+    } else {
+        !ext.eq_ignore_ascii_case("m4a") || quality < 128
+    }
 }
 
 async fn find_output(dir: &Path) -> Result<(PathBuf, Option<PathBuf>), DownloadError> {
@@ -644,7 +740,7 @@ async fn find_output(dir: &Path) -> Result<(PathBuf, Option<PathBuf>), DownloadE
         let path = entry.path();
         if matches!(
             path.extension().and_then(|ext| ext.to_str()),
-            Some("m4a" | "mp3" | "opus" | "ogg" | "flac" | "webm")
+            Some("m4a" | "mp3" | "opus" | "ogg" | "flac" | "webm" | "mp4")
         ) {
             audio.push(path);
         }
@@ -655,27 +751,38 @@ async fn find_output(dir: &Path) -> Result<(PathBuf, Option<PathBuf>), DownloadE
         Some("opus") => 2,
         Some("ogg") => 3,
         Some("flac") => 4,
-        _ => 5,
+        Some("webm") => 5,
+        _ => 6,
     });
-    audio
+    let audio = audio
         .into_iter()
         .next()
-        .map(|audio| {
-            let info = find_info_only(&audio);
-            (audio, info)
-        })
-        .ok_or_else(|| DownloadError::Audio("yt-dlp produced no audio file".to_owned()))
+        .ok_or_else(|| DownloadError::Audio("ytdlprs produced no audio file".to_owned()))?;
+    let info = find_info_only(&audio).await;
+    Ok((audio, info))
 }
 
 async fn read_info(path: &Option<PathBuf>) -> Result<Option<Info>, DownloadError> {
-    let Some(path) = path else {
+    let Some(path) = path.clone() else {
         return Ok(None);
     };
-    let data = tokio::fs::read(path).await?;
-    match serde_json::from_slice::<Info>(&data) {
+    let parsed = tokio::task::spawn_blocking(
+        move || -> std::io::Result<Result<Info, serde_json::Error>> {
+            let file = std::fs::File::open(&path)?;
+            let result = serde_json::from_reader::<_, Info>(std::io::BufReader::with_capacity(
+                16 * 1024,
+                file,
+            ));
+            let _ = std::fs::remove_file(&path);
+            Ok(result)
+        },
+    )
+    .await
+    .map_err(|error| DownloadError::Internal(format!("info json reader failed: {error}")))??;
+    match parsed {
         Ok(info) => Ok(Some(info)),
         Err(error) => {
-            warn!(%error, "could not parse yt-dlp info json");
+            warn!(%error, "could not parse ytdlprs info json");
             Ok(None)
         }
     }
@@ -685,7 +792,7 @@ async fn read_info(path: &Option<PathBuf>) -> Result<Option<Info>, DownloadError
 /// `is_transient` match patterns so it isn't retried across every source.
 fn queue_timeout_message(timeout: Duration) -> String {
     format!(
-        "yt-dlp metadata queue exceeded {}s — giving up on this source",
+        "ytdlprs metadata queue exceeded {}s — giving up on this source",
         timeout.as_secs()
     )
 }
@@ -723,7 +830,7 @@ fn classify_failure(stderr: &str, timeout: Duration) -> DownloadError {
         // bypass; the bot's policy is to report, not to circumvent.
         DownloadError::NotFound
     } else if lower.contains("timed out") || lower.contains("timeout") {
-        DownloadError::SourceUnavailable(format!("yt-dlp timed out after {}s", timeout.as_secs()))
+        DownloadError::SourceUnavailable(format!("ytdlprs timed out after {}s", timeout.as_secs()))
     } else {
         DownloadError::SourceUnavailable(trim_log(stderr))
     }
@@ -793,17 +900,21 @@ mod tests {
         assert_eq!(duration_secs(Some(f64::NAN)), None);
     }
 
-    #[test]
-    fn picks_info_sibling_not_first_directory_match() {
+    #[tokio::test]
+    async fn picks_info_sibling_not_first_directory_match() {
         let dir = tempfile::tempdir().expect("tempdir");
         // This stub sorts before `audio.info.json` alphabetically.
         let stale = dir.path().join("00-stale.info.json");
-        std::fs::write(&stale, br#"{"playlist_count":0}"#).expect("write stub");
+        tokio::fs::write(&stale, br#"{"playlist_count":0}"#)
+            .await
+            .expect("write stub");
         let sibling = dir.path().join("audio.info.json");
-        std::fs::write(&sibling, br#"{"title":"This download"}"#).expect("write sibling");
+        tokio::fs::write(&sibling, br#"{"title":"This download"}"#)
+            .await
+            .expect("write sibling");
         let audio = dir.path().join("audio.m4a");
-        assert_eq!(find_info_only(&audio), Some(sibling));
-        assert_eq!(find_info_only(&dir.path().join("missing.m4a")), None);
+        assert_eq!(find_info_only(&audio).await, Some(sibling));
+        assert_eq!(find_info_only(&dir.path().join("missing.m4a")).await, None);
     }
 
     #[test]
@@ -832,6 +943,18 @@ mod tests {
             info.into_meta().thumbnail_url.as_deref(),
             Some("https://x/cover.jpg")
         );
+    }
+
+    #[test]
+    fn skips_redundant_m4a_and_flac_transcode() {
+        assert!(!needs_transcode("m4a", 192));
+        assert!(!needs_transcode("m4a", 320));
+        assert!(!needs_transcode("m4a", 128));
+        assert!(needs_transcode("m4a", 96));
+        assert!(needs_transcode("webm", 192));
+        assert!(needs_transcode("mp4", 192));
+        assert!(!needs_transcode("flac", 0));
+        assert!(needs_transcode("m4a", 0));
     }
 
     #[test]

@@ -18,7 +18,6 @@ x-bot-environment: &bot-environment
   MAX_CONCURRENT_DOWNLOADS: "4"
   ADMINS: ""
   LOG_LEVEL: "warn"
-  YTDLP_AUTO_UPDATE: "false"
   TMP_DIR: "/data/tmp"
   TMPDIR: "/data/tmp"
 

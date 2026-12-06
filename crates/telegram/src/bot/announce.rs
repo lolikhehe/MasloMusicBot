@@ -60,18 +60,43 @@ pub async fn announce_update(bot: &Bot, state: &AppState) -> AppResult<()> {
 
     let users = state.db.active_user_ids().await?;
     let notes = first_release_block(PATCH_NOTES);
+    let notes = std::sync::Arc::new(notes);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let mut pace = tokio::time::interval(SEND_DELAY);
+    let mut tasks = tokio::task::JoinSet::new();
     let mut sent = 0usize;
     let mut failed = 0usize;
+
     for (user_id, lang) in users {
-        let text = common::i18n::update_notice(lang, &notes);
-        match send::send_html(bot, ChatId(user_id), text).await {
-            Ok(_) => sent += 1,
-            Err(error) => {
-                failed += 1;
-                warn!(user_id, %error, "could not deliver update notice");
+        pace.tick().await;
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        let bot = bot.clone();
+        let notes = std::sync::Arc::clone(&notes);
+        tasks.spawn(async move {
+            let _permit = permit;
+            let text = common::i18n::update_notice(lang, &notes);
+            match send::send_html(&bot, ChatId(user_id), text).await {
+                Ok(_) => true,
+                Err(error) => {
+                    warn!(user_id, %error, "could not deliver update notice");
+                    false
+                }
+            }
+        });
+        while let Some(res) = tasks.try_join_next() {
+            match res {
+                Ok(true) => sent += 1,
+                Ok(false) | Err(_) => failed += 1,
             }
         }
-        tokio::time::sleep(SEND_DELAY).await;
+    }
+    while let Some(res) = tasks.join_next().await {
+        match res {
+            Ok(true) => sent += 1,
+            Ok(false) | Err(_) => failed += 1,
+        }
     }
 
     info!(

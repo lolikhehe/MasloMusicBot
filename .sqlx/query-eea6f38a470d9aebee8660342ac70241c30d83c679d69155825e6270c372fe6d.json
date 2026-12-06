@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n                 (SELECT COUNT(*) FROM tracks) AS tracks,\n                 (SELECT COUNT(*) FROM users) AS users,\n                 (SELECT COALESCE(SUM(uses), 0)::BIGINT FROM tracks) AS sends",
+  "query": "SELECT t.tracks, (SELECT COUNT(*) FROM users) AS users, t.sends\n             FROM (SELECT COUNT(*) AS tracks, COALESCE(SUM(uses), 0)::BIGINT AS sends FROM tracks) t",
   "describe": {
     "columns": [
       {
@@ -31,5 +31,5 @@
       null
     ]
   },
-  "hash": "a237717f1dbd4a8be630d2349ab63d1ac2ad25f10eacd8a456ba81b16ef327e4"
+  "hash": "eea6f38a470d9aebee8660342ac70241c30d83c679d69155825e6270c372fe6d"
 }

@@ -7,58 +7,60 @@
 
 use crate::bot::handlers::confirm_album;
 use crate::state::AppState;
-use common::domain::{Album, Lang, Provider};
+use common::domain::{Album, Lang, Provider, TrackRequest, UserRecord};
 use common::error::HandlerResult;
 use common::i18n;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{Document, Message, ParseMode};
+use tokio::io::AsyncWrite;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::warn;
 
 const MAX_TRACKS: usize = 60;
+const MAX_IMPORT_BYTES: usize = 1_000_000;
+const IMPORT_SEARCH_CONCURRENCY: usize = 4;
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max: usize,
+    exceeded: bool,
+}
+
+impl AsyncWrite for BoundedVecWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.buf.len().saturating_add(data.len()) > self.max {
+            self.exceeded = true;
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "import document exceeds maximum size",
+            )));
+        }
+        self.buf.extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     artist: Option<String>,
     title: String,
-}
-
-/// Minimal CSV reader with quote support — enough for Spotify/TuneMyMusic
-/// exports, without pulling a whole crate into the binary.
-fn csv_rows(input: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut field = String::new();
-    let mut quoted = false;
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if quoted && chars.peek() == Some(&'"') {
-                    field.push('"');
-                    chars.next();
-                } else {
-                    quoted = !quoted;
-                }
-            }
-            ',' if !quoted => row.push(std::mem::take(&mut field)),
-            '\n' if !quoted => {
-                row.push(std::mem::take(&mut field));
-                if row.iter().any(|value| !value.trim().is_empty()) {
-                    rows.push(std::mem::take(&mut row));
-                } else {
-                    row.clear();
-                }
-            }
-            '\r' => {}
-            _ => field.push(ch),
-        }
-    }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
-    }
-    rows
 }
 
 /// Header keys differ across exporters: `Track Name`, `track_name`,
@@ -84,38 +86,95 @@ fn artist_key(key: &str) -> bool {
     )
 }
 
+/// Minimal streaming CSV reader with quote support — enough for Spotify /
+/// TuneMyMusic exports without pulling a whole crate into the binary.
 fn from_csv(input: &str) -> Vec<Entry> {
-    let rows = csv_rows(input);
-    let Some(header) = rows.first() else {
-        return Vec::new();
-    };
-    let title_index = header.iter().position(|key| title_key(key));
-    let artist_index = header.iter().position(|key| artist_key(key));
-    let (title_index, artist_index, skip_header) = match (title_index, artist_index) {
-        (Some(title), artist) => (title, artist, true),
-        (None, _) => (0, if header.len() > 1 { Some(1) } else { None }, false),
-    };
-    rows.into_iter()
-        .skip(usize::from(skip_header))
-        .filter_map(|row| {
-            let title = row.get(title_index)?.trim().to_owned();
-            if title.is_empty() {
-                return None;
+    let mut entries = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = input.chars().peekable();
+    let mut header_indices: Option<(usize, Option<usize>)> = None;
+
+    let mut push_row = |cells: Vec<String>| -> bool {
+        if !cells.iter().any(|value| !value.trim().is_empty()) {
+            return false;
+        }
+        let (title_index, artist_index) = match header_indices {
+            Some(indices) => indices,
+            None => {
+                let title_idx = cells.iter().position(|key| title_key(key));
+                let artist_idx = cells.iter().position(|key| artist_key(key));
+                match (title_idx, artist_idx) {
+                    (Some(title), artist) => {
+                        header_indices = Some((title, artist));
+                        return false;
+                    }
+                    (None, _) => {
+                        let indices = (0, (cells.len() > 1).then_some(1));
+                        header_indices = Some(indices);
+                        indices
+                    }
+                }
             }
+        };
+        if let Some(title) = cells
+            .get(title_index)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
             let artist = artist_index
-                .and_then(|index| row.get(index))
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty());
-            Some(Entry { artist, title })
-        })
-        .collect()
+                .and_then(|index| cells.get(index))
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            entries.push(Entry {
+                artist,
+                title: title.to_owned(),
+            });
+        }
+        entries.len() > MAX_TRACKS
+    };
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if quoted && chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    quoted = !quoted;
+                }
+            }
+            ',' if !quoted => row.push(std::mem::take(&mut field)),
+            '\n' if !quoted => {
+                row.push(std::mem::take(&mut field));
+                if push_row(std::mem::take(&mut row)) {
+                    return entries;
+                }
+            }
+            '\r' => {}
+            _ => field.push(ch),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        let _ = push_row(row);
+    }
+    entries
 }
 
 fn collect_json(value: &serde_json::Value, out: &mut Vec<Entry>) {
+    if out.len() > MAX_TRACKS {
+        return;
+    }
     match value {
         serde_json::Value::Array(items) => {
             for item in items {
                 collect_json(item, out);
+                if out.len() > MAX_TRACKS {
+                    return;
+                }
             }
         }
         serde_json::Value::Object(map) => {
@@ -147,6 +206,9 @@ fn collect_json(value: &serde_json::Value, out: &mut Vec<Entry>) {
                     artist,
                     title: title.to_owned(),
                 });
+                if out.len() > MAX_TRACKS {
+                    return;
+                }
             }
             for (key, child) in map {
                 // Only descend into known collection keys; an `album` object
@@ -156,6 +218,9 @@ fn collect_json(value: &serde_json::Value, out: &mut Vec<Entry>) {
                     "tracks" | "items" | "data" | "songs" | "results" | "playlist" | "entries"
                 ) {
                     collect_json(child, out);
+                    if out.len() > MAX_TRACKS {
+                        return;
+                    }
                 }
             }
         }
@@ -168,6 +233,7 @@ fn from_lines(input: &str) -> Vec<Entry> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .take(MAX_TRACKS + 1)
         .map(|line| {
             for separator in [" – ", " — ", " - ", " –", " — "] {
                 if let Some((artist, title)) = line.split_once(separator) {
@@ -242,12 +308,12 @@ pub async fn handle_import_args(
     bot: &Bot,
     msg: &Message,
     arg: Option<&str>,
-    lang: Lang,
+    user: &UserRecord,
 ) -> HandlerResult {
     let Some(content) = arg.map(str::trim).filter(|value| !value.is_empty()) else {
-        return handle_import_prompt(state, bot, msg, lang).await;
+        return handle_import_prompt(state, bot, msg, user.lang).await;
     };
-    process(state, bot, msg, lang, content).await
+    process(state, bot, msg, user.lang, Some(user), content).await
 }
 
 fn is_import_cancel(text: &str) -> bool {
@@ -264,14 +330,14 @@ pub async fn handle_import_text(
     bot: &Bot,
     msg: &Message,
     text: &str,
-    lang: Lang,
+    user: &UserRecord,
 ) -> HandlerResult {
     if is_import_cancel(text) {
-        bot.send_message(msg.chat.id, i18n::import_cancelled(lang))
+        bot.send_message(msg.chat.id, i18n::import_cancelled(user.lang))
             .await?;
         return Ok(());
     }
-    process(state, bot, msg, lang, text.trim()).await
+    process(state, bot, msg, user.lang, Some(user), text.trim()).await
 }
 
 pub async fn handle_document(
@@ -314,19 +380,39 @@ pub async fn handle_document(
         // --local mode, so read the shared volume directly (compose mounts it
         // read-only and adds the bot to gid 101). Cloud API paths are relative
         // and still go through Teloxide's HTTP download below.
+        let meta = tokio::fs::metadata(&file.path).await?;
+        if meta.len() > MAX_IMPORT_BYTES as u64 {
+            bot.send_message(msg.chat.id, i18n::import_failed(lang))
+                .await?;
+            return Ok(());
+        }
         tokio::fs::read(&file.path).await?
     } else {
-        let mut bytes = Vec::new();
-        bot.download_file(&file.path, &mut bytes).await?;
-        bytes
+        if u64::from(file.size) > MAX_IMPORT_BYTES as u64 {
+            bot.send_message(msg.chat.id, i18n::import_failed(lang))
+                .await?;
+            return Ok(());
+        }
+        let initial_cap = usize::try_from(file.size)
+            .unwrap_or(0)
+            .min(MAX_IMPORT_BYTES);
+        let mut writer = BoundedVecWriter {
+            buf: Vec::with_capacity(initial_cap),
+            max: MAX_IMPORT_BYTES,
+            exceeded: false,
+        };
+        if let Err(error) = bot.download_file(&file.path, &mut writer).await {
+            if writer.exceeded {
+                bot.send_message(msg.chat.id, i18n::import_failed(lang))
+                    .await?;
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        writer.buf
     };
-    if bytes.len() > 1_000_000 {
-        bot.send_message(msg.chat.id, i18n::import_failed(lang))
-            .await?;
-        return Ok(());
-    }
     let content = String::from_utf8_lossy(&bytes);
-    process(&state, &bot, &msg, lang, &content).await
+    process(&state, &bot, &msg, lang, None, &content).await
 }
 
 async fn process(
@@ -334,6 +420,7 @@ async fn process(
     bot: &Bot,
     msg: &Message,
     lang: Lang,
+    known_user: Option<&UserRecord>,
     content: &str,
 ) -> HandlerResult {
     let entries = parse_entries(content);
@@ -347,34 +434,53 @@ async fn process(
             .await?;
         return Ok(());
     }
-    let user = state
-        .db
-        .ensure_user(
-            msg.from
-                .as_ref()
-                .map(|user| user.id.0 as i64)
-                .unwrap_or_default(),
-            lang,
-        )
-        .await?;
+    let user_id = msg
+        .from
+        .as_ref()
+        .map(|user| user.id.0 as i64)
+        .unwrap_or_default();
+    let owned_user;
+    let user = match known_user {
+        Some(user) => user,
+        None => {
+            owned_user = state.db.ensure_user(user_id, lang).await?;
+            &owned_user
+        }
+    };
     let progress = bot
         .send_message(msg.chat.id, i18n::import_progress(lang, entries.len()))
         .await?;
-    let mut tracks = Vec::with_capacity(entries.len());
-    for entry in &entries {
+    let mut slots: Vec<Option<TrackRequest>> = vec![None; entries.len()];
+    let mut searches = JoinSet::new();
+    let sem = Arc::new(Semaphore::new(IMPORT_SEARCH_CONCURRENCY));
+    let search_source = user.search_source;
+    for (index, entry) in entries.iter().enumerate() {
         let query = match &entry.artist {
             Some(artist) => format!("{artist} {}", entry.title),
             None => entry.title.clone(),
         };
-        match state.manager.search(&query, 1, user.search_source).await {
-            Ok(results) => {
-                if let Some(result) = results.into_iter().next() {
-                    tracks.push(result.into_request());
+        let manager = state.manager.clone();
+        let sem = sem.clone();
+        searches.spawn(async move {
+            let _permit = sem.acquire().await.ok()?;
+            match manager.search(&query, 1, search_source).await {
+                Ok(results) => results
+                    .into_iter()
+                    .next()
+                    .map(|result| (index, result.into_request())),
+                Err(error) => {
+                    warn!(%error, query = %query, "playlist entry lookup failed");
+                    None
                 }
             }
-            Err(error) => warn!(%error, query = %query, "playlist entry lookup failed"),
+        });
+    }
+    while let Some(joined) = searches.join_next().await {
+        if let Ok(Some((index, request))) = joined {
+            slots[index] = Some(request);
         }
     }
+    let tracks: Vec<TrackRequest> = slots.into_iter().flatten().collect();
     if tracks.is_empty() {
         bot.edit_message_text(msg.chat.id, progress.id, i18n::import_no_tracks(lang))
             .await?;

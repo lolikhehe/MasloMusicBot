@@ -10,7 +10,9 @@ use common::domain::{
 };
 use common::error::DownloadError;
 use serde::Deserialize;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use url::Url;
 
 /// Which catalog entry an artwork lookup should target.
@@ -44,12 +46,74 @@ pub struct AlbumFacts {
 #[derive(Clone)]
 pub struct ExternalResolver {
     client: reqwest::Client,
+    album_facts_cache: Arc<Mutex<HashMap<String, (AlbumFacts, Instant)>>>,
 }
 
 impl ExternalResolver {
     pub fn new(timeout: Duration) -> Result<Self, reqwest::Error> {
         let client = crate::http::client(timeout)?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            album_facts_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        builder: reqwest::RequestBuilder,
+        provider: &str,
+        not_found_as_not_found: bool,
+    ) -> Result<T, DownloadError> {
+        let response = builder.send().await.map_err(map_reqwest)?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(if not_found_as_not_found {
+                DownloadError::NotFound
+            } else {
+                DownloadError::SourceUnavailable(format!("{provider} endpoint not found"))
+            });
+        }
+        if !status.is_success() {
+            return Err(DownloadError::SourceUnavailable(format!(
+                "{provider} request failed: {status}"
+            )));
+        }
+        let bytes = crate::http::read_bounded(response, 2 * 1024 * 1024)
+            .await
+            .map_err(|err| DownloadError::SourceUnavailable(format!("{provider}: {err}")))?;
+        serde_json::from_slice(&bytes).map_err(|error| {
+            DownloadError::SourceUnavailable(format!("{provider} invalid response: {error}"))
+        })
+    }
+
+    fn cache_album_facts(&self, id: &str, facts: AlbumFacts) {
+        const TTL: Duration = Duration::from_secs(600);
+        const MAX_ENTRIES: usize = 256;
+        let now = Instant::now();
+        let mut guard = self
+            .album_facts_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= MAX_ENTRIES {
+            guard.retain(|_, (_, ts)| now.duration_since(*ts) < TTL);
+            if guard.len() >= MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(id.to_owned(), (facts, now));
+    }
+
+    fn cached_album_facts(&self, id: &str) -> Option<AlbumFacts> {
+        const TTL: Duration = Duration::from_secs(600);
+        let now = Instant::now();
+        let guard = self
+            .album_facts_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(id)
+            .filter(|(_, ts)| now.duration_since(*ts) < TTL)
+            .map(|(facts, _)| facts.clone())
     }
 
     /// Fill metadata for an external track and turn its target into a search.
@@ -97,23 +161,15 @@ impl ExternalResolver {
         let track_url = source_url
             .map(str::to_owned)
             .unwrap_or_else(|| format!("https://open.spotify.com/track/{id}"));
-        let response = self
-            .client
-            .get("https://open.spotify.com/oembed")
-            .query(&[("url", track_url.as_str())])
-            .send()
-            .await
-            .map_err(map_reqwest)?;
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(DownloadError::NotFound);
-        }
-        if !status.is_success() {
-            return Err(DownloadError::SourceUnavailable(format!(
-                "Spotify oEmbed returned {status}"
-            )));
-        }
-        let body: SpotifyOEmbed = response.json().await.map_err(map_reqwest)?;
+        let body: SpotifyOEmbed = self
+            .get_json(
+                self.client
+                    .get("https://open.spotify.com/oembed")
+                    .query(&[("url", track_url.as_str())]),
+                "Spotify oEmbed",
+                true,
+            )
+            .await?;
         let title = clean_title(&body.title);
         if title.is_empty() {
             return Err(DownloadError::NotFound);
@@ -130,17 +186,16 @@ impl ExternalResolver {
 
     async fn apple_track(&self, id: &str) -> Result<TrackMeta, DownloadError> {
         let body: ItunesResponse = self
-            .client
-            .get("https://itunes.apple.com/lookup")
-            .query(&[("id", id), ("entity", "song"), ("country", "us")])
-            .send()
-            .await
-            .map_err(map_reqwest)?
-            .error_for_status()
-            .map_err(map_reqwest)?
-            .json()
-            .await
-            .map_err(map_reqwest)?;
+            .get_json(
+                self.client.get("https://itunes.apple.com/lookup").query(&[
+                    ("id", id),
+                    ("entity", "song"),
+                    ("country", "us"),
+                ]),
+                "iTunes",
+                true,
+            )
+            .await?;
         let Some(track) = body.results.into_iter().next() else {
             return Err(DownloadError::NotFound);
         };
@@ -161,26 +216,22 @@ impl ExternalResolver {
 
     async fn deezer_track(&self, id: &str) -> Result<TrackMeta, DownloadError> {
         let track: DeezerTrack = self
-            .client
-            .get(format!("https://api.deezer.com/track/{id}"))
-            .send()
-            .await
-            .map_err(map_reqwest)?
-            .error_for_status()
-            .map_err(map_reqwest)?
-            .json()
-            .await
-            .map_err(map_reqwest)?;
+            .get_json(
+                self.client
+                    .get(format!("https://api.deezer.com/track/{id}")),
+                "deezer",
+                true,
+            )
+            .await?;
         if track.title.trim().is_empty() {
             return Err(DownloadError::NotFound);
         }
-        let performer = track.artist.as_ref().map(|artist| artist.name.clone());
-        let album = track.album.as_ref().and_then(|album| album.title.clone());
-        let thumbnail_url = track
-            .album
-            .as_ref()
-            .and_then(|album| album.cover_xl.clone().or_else(|| album.cover_big.clone()))
-            .or(track.cover_xl.clone());
+        let performer = track.artist.map(|artist| artist.name);
+        let album_info = track.album;
+        let album = album_info.as_ref().and_then(|album| album.title.clone());
+        let thumbnail_url = album_info
+            .and_then(|album| album.cover_xl.or(album.cover_big))
+            .or(track.cover_xl);
         Ok(TrackMeta {
             title: track.title,
             performer,
@@ -205,17 +256,14 @@ impl ExternalResolver {
         }
         let limit = limit.clamp(1, 20).to_string();
         let page: DeezerTrackList = self
-            .client
-            .get("https://api.deezer.com/search")
-            .query(&[("q", query), ("limit", limit.as_str())])
-            .send()
-            .await
-            .map_err(map_endpoint_reqwest)?
-            .error_for_status()
-            .map_err(map_endpoint_reqwest)?
-            .json()
-            .await
-            .map_err(map_endpoint_reqwest)?;
+            .get_json(
+                self.client
+                    .get("https://api.deezer.com/search")
+                    .query(&[("q", query), ("limit", limit.as_str())]),
+                "deezer",
+                false,
+            )
+            .await?;
         Ok(deezer_results_from_page(page))
     }
 
@@ -231,17 +279,14 @@ impl ExternalResolver {
         }
         let limit = limit.clamp(1, 10).to_string();
         let page: DeezerAlbumList = self
-            .client
-            .get("https://api.deezer.com/search/album")
-            .query(&[("q", query), ("limit", limit.as_str())])
-            .send()
-            .await
-            .map_err(map_endpoint_reqwest)?
-            .error_for_status()
-            .map_err(map_endpoint_reqwest)?
-            .json()
-            .await
-            .map_err(map_endpoint_reqwest)?;
+            .get_json(
+                self.client
+                    .get("https://api.deezer.com/search/album")
+                    .query(&[("q", query), ("limit", limit.as_str())]),
+                "deezer",
+                false,
+            )
+            .await?;
         Ok(deezer_albums_from_page(page))
     }
 
@@ -258,17 +303,14 @@ impl ExternalResolver {
         }
         let limit = limit.clamp(1, 10).to_string();
         let page: DeezerPlaylistList = self
-            .client
-            .get("https://api.deezer.com/search/playlist")
-            .query(&[("q", query), ("limit", limit.as_str())])
-            .send()
-            .await
-            .map_err(map_endpoint_reqwest)?
-            .error_for_status()
-            .map_err(map_endpoint_reqwest)?
-            .json()
-            .await
-            .map_err(map_endpoint_reqwest)?;
+            .get_json(
+                self.client
+                    .get("https://api.deezer.com/search/playlist")
+                    .query(&[("q", query), ("limit", limit.as_str())]),
+                "deezer",
+                false,
+            )
+            .await?;
         Ok(deezer_playlists_from_page(page))
     }
 
@@ -289,19 +331,16 @@ impl ExternalResolver {
             ArtworkKind::Album => "https://api.deezer.com/search/album",
             ArtworkKind::Artist => "https://api.deezer.com/search/artist",
         };
-        let payload: serde_json::Value = self
-            .client
-            .get(endpoint)
-            .query(&[("q", query), ("limit", "1")])
-            .send()
-            .await
-            .map_err(map_endpoint_reqwest)?
-            .error_for_status()
-            .map_err(map_endpoint_reqwest)?
-            .json()
-            .await
-            .map_err(map_endpoint_reqwest)?;
-        Ok(artwork_from_payload(kind, &payload))
+        let page: DeezerArtworkPage = self
+            .get_json(
+                self.client
+                    .get(endpoint)
+                    .query(&[("q", query), ("limit", "1")]),
+                "deezer",
+                false,
+            )
+            .await?;
+        Ok(artwork_from_page(kind, page))
     }
 
     /// Public iTunes Search API, `entity=album` (no auth). Used by `/alb <name>`;
@@ -318,22 +357,17 @@ impl ExternalResolver {
         }
         let limit = limit.clamp(1, 10).to_string();
         let body: ItunesResponse = self
-            .client
-            .get("https://itunes.apple.com/search")
-            .query(&[
-                ("term", query),
-                ("entity", "album"),
-                ("country", "US"),
-                ("limit", limit.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(map_endpoint_reqwest)?
-            .error_for_status()
-            .map_err(map_endpoint_reqwest)?
-            .json()
-            .await
-            .map_err(map_endpoint_reqwest)?;
+            .get_json(
+                self.client.get("https://itunes.apple.com/search").query(&[
+                    ("term", query),
+                    ("entity", "album"),
+                    ("country", "US"),
+                    ("limit", limit.as_str()),
+                ]),
+                "apple",
+                false,
+            )
+            .await?;
         Ok(apple_albums_from_response(body))
     }
 
@@ -351,22 +385,17 @@ impl ExternalResolver {
             return Ok(None);
         }
         let body: ItunesResponse = self
-            .client
-            .get("https://itunes.apple.com/search")
-            .query(&[
-                ("term", query),
-                ("entity", "song"),
-                ("country", "US"),
-                ("limit", "3"),
-            ])
-            .send()
-            .await
-            .map_err(map_endpoint_reqwest)?
-            .error_for_status()
-            .map_err(map_endpoint_reqwest)?
-            .json()
-            .await
-            .map_err(map_endpoint_reqwest)?;
+            .get_json(
+                self.client.get("https://itunes.apple.com/search").query(&[
+                    ("term", query),
+                    ("entity", "song"),
+                    ("country", "US"),
+                    ("limit", "3"),
+                ]),
+                "apple",
+                false,
+            )
+            .await?;
         for track in body.results {
             if track.wrapper_type.as_deref() != Some("track") {
                 continue;
@@ -408,24 +437,39 @@ impl ExternalResolver {
             "album"
         };
         let body: DeezerAlbum = self
-            .client
-            .get(format!("https://api.deezer.com/{endpoint}/{id}"))
-            .send()
-            .await
-            .map_err(map_reqwest)?
-            .error_for_status()
-            .map_err(map_reqwest)?
-            .json()
-            .await
-            .map_err(map_reqwest)?;
+            .get_json(
+                self.client
+                    .get(format!("https://api.deezer.com/{endpoint}/{id}")),
+                "deezer",
+                true,
+            )
+            .await?;
+
+        if endpoint == "album" && !body.title.trim().is_empty() {
+            self.cache_album_facts(
+                &id,
+                AlbumFacts {
+                    artist: body
+                        .artist
+                        .map(|artist| artist.name)
+                        .filter(|name| !name.trim().is_empty()),
+                    release_year: body.release_date.as_deref().and_then(deezer_year),
+                    label: body.label.filter(|label| !label.trim().is_empty()),
+                    genres: body
+                        .genres
+                        .map(DeezerGenreList::into_names)
+                        .unwrap_or_default(),
+                },
+            );
+        }
 
         let cover = body.cover_xl.or(body.cover_big);
-        let album_name = body.title.clone();
+        let album_name = body.title;
         let mut tracks = Vec::new();
         for track in body.tracks.data.into_iter().take(limit) {
             let meta = TrackMeta {
                 title: track.title,
-                performer: track.artist.as_ref().map(|artist| artist.name.clone()),
+                performer: track.artist.map(|artist| artist.name),
                 album: Some(album_name.clone()),
                 duration_secs: track.duration,
                 thumbnail_url: cover.clone(),
@@ -455,21 +499,21 @@ impl ExternalResolver {
         let Some(id) = album_id_from_url(source_url, "deezer.com", &["album"]) else {
             return Ok(None);
         };
+        if let Some(cached) = self.cached_album_facts(&id) {
+            return Ok(Some(cached));
+        }
         let body: DeezerAlbumDetail = self
-            .client
-            .get(format!("https://api.deezer.com/album/{id}"))
-            .send()
-            .await
-            .map_err(map_reqwest)?
-            .error_for_status()
-            .map_err(map_reqwest)?
-            .json()
-            .await
-            .map_err(map_reqwest)?;
+            .get_json(
+                self.client
+                    .get(format!("https://api.deezer.com/album/{id}")),
+                "deezer",
+                true,
+            )
+            .await?;
         if body.title.trim().is_empty() {
             return Ok(None);
         }
-        Ok(Some(AlbumFacts {
+        let facts = AlbumFacts {
             artist: body
                 .artist
                 .map(|artist| artist.name)
@@ -480,7 +524,9 @@ impl ExternalResolver {
                 .genres
                 .map(DeezerGenreList::into_names)
                 .unwrap_or_default(),
-        }))
+        };
+        self.cache_album_facts(&id, facts.clone());
+        Ok(Some(facts))
     }
 
     /// Top tracks of an artist by name, for `/artist <name>`. Deezer's
@@ -496,33 +542,27 @@ impl ExternalResolver {
             return Ok(None);
         }
         let search: DeezerArtistSearchPage = self
-            .client
-            .get("https://api.deezer.com/search/artist")
-            .query(&[("q", query), ("limit", "1")])
-            .send()
-            .await
-            .map_err(map_endpoint_reqwest)?
-            .error_for_status()
-            .map_err(map_endpoint_reqwest)?
-            .json()
-            .await
-            .map_err(map_endpoint_reqwest)?;
+            .get_json(
+                self.client
+                    .get("https://api.deezer.com/search/artist")
+                    .query(&[("q", query), ("limit", "1")]),
+                "deezer",
+                false,
+            )
+            .await?;
         let Some(artist) = search.data.into_iter().next() else {
             return Ok(None);
         };
         let limit_str = limit.to_string();
         let top: DeezerTrackList = self
-            .client
-            .get(format!("https://api.deezer.com/artist/{}/top", artist.id))
-            .query(&[("limit", limit_str.as_str())])
-            .send()
-            .await
-            .map_err(map_endpoint_reqwest)?
-            .error_for_status()
-            .map_err(map_endpoint_reqwest)?
-            .json()
-            .await
-            .map_err(map_endpoint_reqwest)?;
+            .get_json(
+                self.client
+                    .get(format!("https://api.deezer.com/artist/{}/top", artist.id))
+                    .query(&[("limit", limit_str.as_str())]),
+                "deezer",
+                false,
+            )
+            .await?;
         // Deezer can answer 200 with an error envelope. That is an outage, not
         // "this artist has no top tracks" (which callers render as "none").
         if top.error.is_some() {
@@ -534,28 +574,123 @@ impl ExternalResolver {
         Ok((!results.is_empty()).then_some(results))
     }
 
+    /// Up to `limit` tracks from Deezer related artists, interleaved round-robin.
+    pub async fn deezer_similar_tracks(
+        &self,
+        artist: &str,
+        exclude_title: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, DownloadError> {
+        let artist = artist.trim();
+        if artist.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let search: DeezerArtistSearchPage = self
+            .get_json(
+                self.client
+                    .get("https://api.deezer.com/search/artist")
+                    .query(&[("q", artist), ("limit", "1")]),
+                "deezer",
+                false,
+            )
+            .await?;
+        let Some(seed) = search.data.into_iter().next() else {
+            return Ok(Vec::new());
+        };
+        let related: DeezerArtistSearchPage = self
+            .get_json(
+                self.client
+                    .get(format!("https://api.deezer.com/artist/{}/related", seed.id))
+                    .query(&[("limit", "6")]),
+                "deezer",
+                false,
+            )
+            .await?;
+        if related.data.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut joins = tokio::task::JoinSet::new();
+        for (idx, rel) in related.data.into_iter().take(6).enumerate() {
+            let resolver = self.clone();
+            joins.spawn(async move {
+                let top = resolver
+                    .get_json::<DeezerTrackList>(
+                        resolver
+                            .client
+                            .get(format!("https://api.deezer.com/artist/{}/top", rel.id))
+                            .query(&[("limit", "3")]),
+                        "deezer",
+                        false,
+                    )
+                    .await
+                    .ok()
+                    .filter(|page| page.error.is_none())
+                    .map(deezer_results_from_page)
+                    .unwrap_or_default();
+                (idx, top)
+            });
+        }
+
+        let mut buckets: Vec<(usize, Vec<SearchResult>)> = Vec::new();
+        while let Some(joined) = joins.join_next().await {
+            if let Ok(item) = joined {
+                buckets.push(item);
+            }
+        }
+        buckets.sort_by_key(|(idx, _)| *idx);
+
+        let exclude_lc = exclude_title.trim().to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(limit);
+        let max_depth = buckets.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+        for round in 0..max_depth {
+            for (_, bucket) in &buckets {
+                let Some(track) = bucket.get(round) else {
+                    continue;
+                };
+                if !exclude_lc.is_empty() && track.meta.title.trim().to_lowercase() == exclude_lc {
+                    continue;
+                }
+                let dedup = format!(
+                    "{}:{}",
+                    track
+                        .meta
+                        .performer
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_lowercase(),
+                    track.meta.title.trim().to_lowercase()
+                );
+                if seen.insert(dedup) {
+                    out.push(track.clone());
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     async fn apple_album(&self, album: &AlbumRef, limit: usize) -> Result<Album, DownloadError> {
         let id = album_id_from_url(album.url.as_deref(), "music.apple.com", &["album"])
             .ok_or_else(|| {
                 DownloadError::Unsupported("invalid Apple Music album URL".to_owned())
             })?;
         let body: ItunesResponse = self
-            .client
-            .get("https://itunes.apple.com/lookup")
-            .query(&[
-                ("id", id.as_str()),
-                ("entity", "song"),
-                ("country", "us"),
-                ("limit", "200"),
-            ])
-            .send()
-            .await
-            .map_err(map_reqwest)?
-            .error_for_status()
-            .map_err(map_reqwest)?
-            .json()
-            .await
-            .map_err(map_reqwest)?;
+            .get_json(
+                self.client.get("https://itunes.apple.com/lookup").query(&[
+                    ("id", id.as_str()),
+                    ("entity", "song"),
+                    ("country", "us"),
+                    ("limit", "200"),
+                ]),
+                "apple",
+                true,
+            )
+            .await?;
         let mut title = album
             .title
             .clone()
@@ -729,13 +864,12 @@ fn deezer_results_from_page(page: DeezerTrackList) -> Vec<SearchResult> {
         if title.is_empty() {
             continue;
         }
-        let performer = track.artist.as_ref().map(|artist| artist.name.clone());
-        let album = track.album.as_ref().and_then(|album| album.title.clone());
-        let thumbnail_url = track
-            .album
-            .as_ref()
-            .and_then(|album| album.cover_xl.clone().or_else(|| album.cover_big.clone()))
-            .or_else(|| track.cover_xl.clone());
+        let performer = track.artist.map(|artist| artist.name);
+        let album_info = track.album;
+        let album = album_info.as_ref().and_then(|album| album.title.clone());
+        let thumbnail_url = album_info
+            .and_then(|album| album.cover_xl.or(album.cover_big))
+            .or(track.cover_xl);
         let meta = TrackMeta {
             title,
             performer,
@@ -760,27 +894,20 @@ fn deezer_results_from_page(page: DeezerTrackList) -> Vec<SearchResult> {
 
 /// Pull the largest artwork URL out of a Deezer search response. Kept pure so
 /// the three response shapes can be unit-tested without network access.
-fn artwork_from_payload(kind: ArtworkKind, payload: &serde_json::Value) -> Option<String> {
-    let first = payload.get("data")?.as_array()?.first()?;
+fn artwork_from_page(kind: ArtworkKind, page: DeezerArtworkPage) -> Option<String> {
+    let first = page.data.into_iter().next()?;
     let image = match kind {
-        ArtworkKind::Track => first.get("album").and_then(|album| {
-            album
-                .get("cover_xl")
-                .or_else(|| album.get("cover_big"))
-                .or_else(|| album.get("cover_medium"))
-        }),
-        ArtworkKind::Album => first
-            .get("cover_xl")
-            .or_else(|| first.get("cover_big"))
-            .or_else(|| first.get("cover_medium")),
+        ArtworkKind::Track => first
+            .album
+            .and_then(|album| album.cover_xl.or(album.cover_big).or(album.cover_medium)),
+        ArtworkKind::Album => first.cover_xl.or(first.cover_big).or(first.cover_medium),
         ArtworkKind::Artist => first
-            .get("picture_xl")
-            .or_else(|| first.get("picture_big"))
-            .or_else(|| first.get("picture_medium")),
-    }?
-    .as_str()?
-    .trim();
-    (!image.is_empty()).then(|| image.to_owned())
+            .picture_xl
+            .or(first.picture_big)
+            .or(first.picture_medium),
+    }?;
+    let trimmed = image.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Track/album lookups by id: a 404 means the requested item is gone.
@@ -794,17 +921,6 @@ fn map_reqwest(error: reqwest::Error) -> DownloadError {
         None => {
             DownloadError::SourceUnavailable("metadata request failed: network error".to_owned())
         }
-    }
-}
-
-/// Search/list endpoints: a 404 means the endpoint itself is unavailable, not
-/// that the user's track was missing. Don't report an outage as "not found".
-fn map_endpoint_reqwest(error: reqwest::Error) -> DownloadError {
-    match error.status() {
-        Some(reqwest::StatusCode::NOT_FOUND) => {
-            DownloadError::SourceUnavailable("deezer endpoint not found".to_owned())
-        }
-        _ => map_reqwest(error),
     }
 }
 
@@ -935,7 +1051,49 @@ struct DeezerAlbum {
     #[serde(default)]
     cover_big: Option<String>,
     #[serde(default)]
+    artist: Option<DeezerArtist>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    genres: Option<DeezerGenreList>,
+    #[serde(default)]
     tracks: DeezerTrackList,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeezerArtworkPage {
+    #[serde(default)]
+    data: Vec<DeezerArtworkItem>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeezerArtworkItem {
+    #[serde(default)]
+    album: Option<DeezerArtworkAlbum>,
+    #[serde(default)]
+    cover_xl: Option<String>,
+    #[serde(default)]
+    cover_big: Option<String>,
+    #[serde(default)]
+    cover_medium: Option<String>,
+    #[serde(default)]
+    picture_xl: Option<String>,
+    #[serde(default)]
+    picture_big: Option<String>,
+    #[serde(default)]
+    picture_medium: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeezerArtworkAlbum {
+    #[serde(default)]
+    cover_xl: Option<String>,
+    #[serde(default)]
+    cover_big: Option<String>,
+    #[serde(default)]
+    cover_medium: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1094,53 +1252,66 @@ mod tests {
 
     #[test]
     fn extracts_largest_artwork_from_deezer_payloads() {
-        let track = serde_json::json!({
-            "data": [{ "album": { "cover_big": "https://x/500.jpg", "cover_xl": "https://x/1000.jpg" } }]
-        });
+        let track: DeezerArtworkPage = serde_json::from_str(
+            r#"{ "data": [{ "album": { "cover_big": "https://x/500.jpg", "cover_xl": "https://x/1000.jpg" } }] }"#,
+        )
+        .expect("track");
         assert_eq!(
-            artwork_from_payload(ArtworkKind::Track, &track).as_deref(),
+            artwork_from_page(ArtworkKind::Track, track).as_deref(),
             Some("https://x/1000.jpg")
         );
 
-        let album = serde_json::json!({
-            "data": [{ "cover_big": "https://x/500.jpg" }]
-        });
+        let album: DeezerArtworkPage =
+            serde_json::from_str(r#"{ "data": [{ "cover_big": "https://x/500.jpg" }] }"#)
+                .expect("album");
         assert_eq!(
-            artwork_from_payload(ArtworkKind::Album, &album).as_deref(),
+            artwork_from_page(ArtworkKind::Album, album).as_deref(),
             Some("https://x/500.jpg")
         );
 
-        let artist = serde_json::json!({
-            "data": [{ "picture_xl": "https://x/artist.jpg" }]
-        });
+        let artist: DeezerArtworkPage =
+            serde_json::from_str(r#"{ "data": [{ "picture_xl": "https://x/artist.jpg" }] }"#)
+                .expect("artist");
         assert_eq!(
-            artwork_from_payload(ArtworkKind::Artist, &artist).as_deref(),
+            artwork_from_page(ArtworkKind::Artist, artist).as_deref(),
             Some("https://x/artist.jpg")
         );
 
         // Medium tier is the last resort when xl/big are absent.
-        let medium = serde_json::json!({
+        let medium_json = r#"{
             "data": [{
                 "album": { "cover_medium": "https://x/250.jpg" },
                 "cover_medium": "https://x/album-250.jpg",
                 "picture_medium": "https://x/artist-250.jpg"
             }]
-        });
+        }"#;
         assert_eq!(
-            artwork_from_payload(ArtworkKind::Track, &medium).as_deref(),
+            artwork_from_page(
+                ArtworkKind::Track,
+                serde_json::from_str(medium_json).expect("medium")
+            )
+            .as_deref(),
             Some("https://x/250.jpg")
         );
         assert_eq!(
-            artwork_from_payload(ArtworkKind::Album, &medium).as_deref(),
+            artwork_from_page(
+                ArtworkKind::Album,
+                serde_json::from_str(medium_json).expect("medium")
+            )
+            .as_deref(),
             Some("https://x/album-250.jpg")
         );
         assert_eq!(
-            artwork_from_payload(ArtworkKind::Artist, &medium).as_deref(),
+            artwork_from_page(
+                ArtworkKind::Artist,
+                serde_json::from_str(medium_json).expect("medium")
+            )
+            .as_deref(),
             Some("https://x/artist-250.jpg")
         );
 
-        let empty = serde_json::json!({ "data": [] });
-        assert_eq!(artwork_from_payload(ArtworkKind::Track, &empty), None);
+        let empty: DeezerArtworkPage = serde_json::from_str(r#"{ "data": [] }"#).expect("empty");
+        assert_eq!(artwork_from_page(ArtworkKind::Track, empty), None);
     }
 
     #[test]
@@ -1149,19 +1320,9 @@ mod tests {
             .get("http://[::1")
             .build()
             .expect_err("malformed URL");
-        for message in [
-            map_reqwest(error).to_string(),
-            map_endpoint_reqwest(
-                reqwest::Client::new()
-                    .get("http://[::1")
-                    .build()
-                    .expect_err("malformed URL"),
-            )
-            .to_string(),
-        ] {
-            assert!(!message.contains("::1"), "{message}");
-            assert!(!message.contains("http"), "{message}");
-        }
+        let message = map_reqwest(error).to_string();
+        assert!(!message.contains("::1"), "{message}");
+        assert!(!message.contains("http"), "{message}");
     }
 
     #[test]

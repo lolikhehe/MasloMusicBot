@@ -19,10 +19,12 @@ use teloxide::prelude::Requester;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
+    common::runtime::build_tokio_runtime()?.block_on(async_main())
+}
 
+async fn async_main() -> anyhow::Result<()> {
     let config = Arc::new(Config::from_env()?);
     init_tracing(&config);
 
@@ -60,7 +62,11 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| "unknown_bot".to_owned());
     tracing::info!(bot_username = %bot_username, "connected to Telegram");
 
-    let acoustid = config.acoustid_api_key.clone().map(AcoustId::new);
+    let acoustid = config
+        .acoustid_api_key
+        .clone()
+        .map(AcoustId::new)
+        .transpose()?;
     let state = AppState::new(config.clone(), db, manager, bot_username, acoustid);
     // Opt-in digests. The planner is a detached task; all replicas sweep the
     // same Postgres rows and a CAS on `next_send_at` elects a single sender.

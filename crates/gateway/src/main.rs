@@ -8,7 +8,7 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, serve};
@@ -23,7 +23,7 @@ use tracing::{error, info, warn};
 struct GatewayState {
     client: reqwest::Client,
     upstream: String,
-    path: String,
+    upstream_url: String,
     secret: Option<String>,
     webhook_url: String,
     secret_configured: bool,
@@ -106,9 +106,7 @@ async fn webhook(State(state): State<GatewayState>, headers: HeaderMap, body: By
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    let mut request = state
-        .client
-        .post(format!("{}{}", state.upstream, state.path));
+    let mut request = state.client.post(&state.upstream_url);
     if let Some(content_type) = headers
         .get("content-type")
         .and_then(|value| value.to_str().ok())
@@ -118,21 +116,20 @@ async fn webhook(State(state): State<GatewayState>, headers: HeaderMap, body: By
     if let Some(secret) = state.secret.as_deref() {
         request = request.header("x-telegram-bot-api-secret-token", secret);
     }
-    match request.body(body.to_vec()).send().await {
+    match request.body(body).send().await {
         Ok(response) => {
             let status =
                 StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let content_type = response
                 .headers()
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("text/plain; charset=utf-8")
-                .to_owned();
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| HeaderValue::from_bytes(value.as_bytes()).ok())
+                .unwrap_or_else(|| HeaderValue::from_static("text/plain; charset=utf-8"));
             match response.bytes().await {
                 Ok(bytes) => (
                     status,
                     [(axum::http::header::CONTENT_TYPE, content_type)],
-                    bytes.to_vec(),
+                    bytes,
                 )
                     .into_response(),
                 Err(error) => {
@@ -205,12 +202,13 @@ async fn main() -> anyhow::Result<()> {
         warn!("WEBHOOK_SECRET is not set: anyone who knows the URL can post updates");
     }
 
+    let upstream_url = format!("{}{}", cfg.upstream, cfg.path);
     let state = GatewayState {
         client: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()?,
         upstream: cfg.upstream.clone(),
-        path: cfg.path.clone(),
+        upstream_url,
         secret: cfg.secret.clone(),
         secret_configured: cfg.secret.is_some(),
         webhook_url,
@@ -264,13 +262,9 @@ async fn main() -> anyhow::Result<()> {
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
     tokio::spawn(async move {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => {
-                info!("shutdown requested");
-                shutdown_handle.graceful_shutdown(None);
-            }
-            Err(error) => error!(%error, "ctrl_c failed"),
-        }
+        wait_for_shutdown_signal().await;
+        info!("shutdown requested");
+        shutdown_handle.graceful_shutdown(None);
     });
 
     info!(%https_addr, "HTTPS listener up");
@@ -283,6 +277,36 @@ async fn main() -> anyhow::Result<()> {
     http_task.abort();
     acme_task.abort();
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if let Err(error) = res {
+                            error!(%error, "ctrl_c failed");
+                        }
+                    }
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(error) => {
+                error!(%error, "SIGTERM handler failed");
+                if let Err(error) = tokio::signal::ctrl_c().await {
+                    error!(%error, "ctrl_c failed");
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            error!(%error, "ctrl_c failed");
+        }
+    }
 }
 
 #[cfg(test)]

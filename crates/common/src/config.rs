@@ -27,9 +27,6 @@ pub struct Config {
     pub rate_limit_per_min: u32,
     /// Inline queries fire once per keystroke; a separate (looser) budget.
     pub rate_limit_inline_per_min: u32,
-    /// Optional Last.fm API key (https://www.last.fm/api/account); enables the
-    /// inline "now playing" suggestion via the public recent-tracks feed.
-    pub lastfm_api_key: Option<String>,
     /// Optional AcoustID API key; enables sound-based recognition of uploaded
     /// audio via Chromaprint (fpcalc) + the AcoustID lookup API.
     pub acoustid_api_key: Option<String>,
@@ -57,6 +54,18 @@ pub struct Config {
     pub webhook_secret: Option<String>,
     /// Max simultaneous HTTPS connections Telegram opens to the webhook (1-100).
     pub webhook_max_connections: u8,
+    /// Max concurrent metadata/search ytdlprs probe subprocesses.
+    pub ytdlp_metadata_concurrency: usize,
+    /// Concurrent fragment downloads (`-N`) per ytdlprs invocation.
+    pub ytdlp_concurrent_fragments: u8,
+    /// Max worker threads passed to ffmpeg (`-threads`).
+    pub ffmpeg_threads: u8,
+    /// Max concurrent collage renders & cover fan-outs.
+    pub collage_concurrency: usize,
+    /// Max jobs a worker claims into memory at once.
+    pub worker_drain_cap: usize,
+    /// Tightens in-memory cache bounds for small (256-512 MB) containers.
+    pub low_memory: bool,
 }
 
 impl Config {
@@ -145,7 +154,6 @@ impl Config {
             })
             .transpose()?;
 
-        let lastfm_api_key = env_optional("LASTFM_API_KEY");
         let acoustid_api_key = env_optional("ACOUSTID_API_KEY");
 
         let webhook_url = env_optional("WEBHOOK_URL")
@@ -169,6 +177,14 @@ impl Config {
         if !(1..=100).contains(&webhook_max_connections) {
             bail!("WEBHOOK_MAX_CONNECTIONS must be between 1 and 100");
         }
+        let ytdlp_metadata_concurrency =
+            env_parse("YTDLP_METADATA_CONCURRENCY", 3usize)?.clamp(1, 16);
+        let ytdlp_concurrent_fragments = env_parse("YTDLP_CONCURRENT_FRAGMENTS", 2u8)?.clamp(1, 8);
+        let ffmpeg_threads = env_parse("FFMPEG_THREADS", 2u8)?.clamp(1, 16);
+        let collage_concurrency = env_parse("COLLAGE_CONCURRENCY", 2usize)?.clamp(1, 8);
+        let worker_drain_cap = env_parse("WORKER_DRAIN_CAP", 6usize)?.clamp(1, 32);
+        let low_memory = env_optional("LOW_MEMORY")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
         let mut tmp_dir =
             PathBuf::from(env_optional("TMP_DIR").unwrap_or_else(|| "./data/tmp".to_owned()));
@@ -192,12 +208,13 @@ impl Config {
             max_concurrent_downloads,
             admins,
             storage_chat_id,
-            lastfm_api_key,
             acoustid_api_key,
             default_lang: env_optional("DEFAULT_LANG")
                 .and_then(|value| Lang::from_code(&value))
                 .unwrap_or(Lang::En),
-            ytdlp_path: env_optional("YTDLP_PATH").unwrap_or_else(|| "yt-dlp".to_owned()),
+            ytdlp_path: env_optional("YTDLPRS_PATH")
+                .or_else(|| env_optional("YTDLP_PATH"))
+                .unwrap_or_else(|| "ytdlprs".to_owned()),
             ffmpeg_path: env_optional("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".to_owned()),
             log_level: env_optional("LOG_LEVEL").unwrap_or_else(|| "info".to_owned()),
             log_json: env_optional("LOG_FORMAT")
@@ -219,6 +236,12 @@ impl Config {
             webhook_addr: env_parse("WEBHOOK_ADDR", "0.0.0.0:8080".parse::<SocketAddr>()?)?,
             webhook_secret,
             webhook_max_connections,
+            ytdlp_metadata_concurrency,
+            ytdlp_concurrent_fragments,
+            ffmpeg_threads,
+            collage_concurrency,
+            worker_drain_cap,
+            low_memory,
         })
     }
 

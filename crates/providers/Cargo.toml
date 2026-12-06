@@ -1,6 +1,6 @@
 ﻿[package]
 name = "providers"
-description = "Music source providers (yt-dlp) and metadata matchers"
+description = "Music source providers (ytdlprs) and metadata matchers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 common.workspace = true
 feed-rs.workspace = true
+moka.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

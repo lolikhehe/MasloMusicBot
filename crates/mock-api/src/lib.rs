@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 
 #[derive(Default)]
 pub struct Shared {
+    pub record_history: bool,
     pub updates: Mutex<VecDeque<Value>>,
     pub messages: Mutex<Vec<Value>>,
     pub audios: Mutex<Vec<Value>>,
@@ -48,7 +49,7 @@ impl MockServer {
     pub async fn start(
         handler: impl Fn(&HttpRequest, &Shared) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
-        Self::start_on("127.0.0.1:0".parse().expect("loopback addr"), handler)
+        Self::start_with_history("127.0.0.1:0".parse().expect("loopback addr"), true, handler)
             .await
             .expect("bind mock server")
     }
@@ -57,9 +58,20 @@ impl MockServer {
         addr: SocketAddr,
         handler: impl Fn(&HttpRequest, &Shared) -> Option<String> + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        Self::start_with_history(addr, true, handler).await
+    }
+
+    pub async fn start_with_history(
+        addr: SocketAddr,
+        record_history: bool,
+        handler: impl Fn(&HttpRequest, &Shared) -> Option<String> + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            record_history,
+            ..Default::default()
+        });
         let handler = Arc::new(handler);
         let shared_for_task = shared.clone();
         let task = tokio::spawn(async move {
@@ -174,7 +186,9 @@ pub fn bot_api_response(
     message_id: &AtomicU64,
 ) -> Option<String> {
     let method = api_method(&request.path);
-    shared.calls.lock().expect("calls").push(method.clone());
+    if shared.record_history {
+        shared.calls.lock().expect("calls").push(method.clone());
+    }
     match method.as_str() {
         "getme" => Some(json_response(json!({
             "ok": true,
@@ -214,14 +228,16 @@ pub fn bot_api_response(
                 .unwrap_or_else(|_| json!({"raw": request.body}));
             let chat_id = payload["chat_id"].clone();
             let id = message_id.fetch_add(1, Ordering::Relaxed);
-            if method == "sendmessage" {
-                shared
-                    .messages
-                    .lock()
-                    .expect("messages")
-                    .push(payload.clone());
-            } else if method == "sendaudio" {
-                shared.audios.lock().expect("audios").push(payload.clone());
+            if shared.record_history {
+                if method == "sendmessage" {
+                    shared
+                        .messages
+                        .lock()
+                        .expect("messages")
+                        .push(payload.clone());
+                } else if method == "sendaudio" {
+                    shared.audios.lock().expect("audios").push(payload.clone());
+                }
             }
             shared.replies.fetch_add(1, Ordering::Relaxed);
             Some(json_response(json!({

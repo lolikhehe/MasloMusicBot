@@ -1,6 +1,7 @@
-//! Last.fm scrobble statistics (`/profile`, `/lastfmstats`) and PNG collages
-//! (`/collage`). All data comes from the public Last.fm API with the operator's
-//! key; users only provide their public nickname via `/lastfm`.
+//! Listening statistics (`/profile`, `/lbstats`) and PNG collages (`/collage`).
+//! Uses ListenBrainz (`api.listenbrainz.org/1/`) when `/lb <nick>` is connected,
+//! falling back to the user's local Postgres `listens` / `tracks` history when
+//! no ListenBrainz account is linked or ListenBrainz has no data for the period.
 
 use crate::bot::handlers::escape_html;
 use crate::state::AppState;
@@ -9,9 +10,10 @@ use common::error::HandlerResult;
 use common::i18n;
 use providers::external::ArtworkKind;
 use providers::http;
-use providers::lastfm::{LastFmClient, ScrobbleItem, StatsKind, StatsPeriod};
-use std::collections::HashMap;
+use providers::listenbrainz::{ProfileSummary, ScrobbleItem, StatsKind, StatsPeriod};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use storage::LocalTopKind;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile, ParseMode};
 use tokio::sync::Semaphore;
@@ -31,42 +33,84 @@ fn unix_now() -> i64 {
 /// the cap only stops a misbehaving host from buffering an unbounded body.
 const MAX_COVER_BYTES: u64 = 4 * 1024 * 1024;
 /// Simultaneous artwork resolutions/downloads per collage.
-const COVER_PARALLELISM: usize = 6;
+const COVER_PARALLELISM: usize = 4;
 
 struct Context {
-    client: LastFmClient,
-    nick: String,
+    nick: Option<String>,
+    user_id: i64,
     lang: Lang,
 }
 
 async fn context(
-    state: &AppState,
     bot: &Bot,
-    msg: &Message,
-    lang: Lang,
+    chat: ChatId,
+    user_id: i64,
+    user: &UserRecord,
 ) -> Result<Option<Context>, BoxError> {
-    let user_id = msg
-        .from
-        .as_ref()
-        .map(|user| user.id.0 as i64)
-        .unwrap_or(msg.chat.id.0);
-    let user = state.db.ensure_user(user_id, lang).await?;
+    let lang = user.lang;
     if !user.lastfm_stats {
-        bot.send_message(msg.chat.id, i18n::lastfm_stats_disabled(lang))
+        bot.send_message(chat, i18n::lastfm_stats_disabled(lang))
             .await?;
         return Ok(None);
     }
-    let Some(nick) = user.lastfm_user.filter(|value| !value.is_empty()) else {
-        bot.send_message(msg.chat.id, i18n::lastfm_not_connected(lang))
-            .await?;
-        return Ok(None);
+    let nick = user
+        .lastfm_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(Some(Context {
+        nick,
+        user_id,
+        lang,
+    }))
+}
+
+fn since_for(period: StatsPeriod) -> i64 {
+    period.window_secs().map_or(0, |window| unix_now() - window)
+}
+
+fn map_local_items(rows: Vec<storage::LocalTopItem>) -> Vec<ScrobbleItem> {
+    rows.into_iter()
+        .map(|row| ScrobbleItem {
+            name: row.name,
+            secondary: row.secondary,
+            playcount: row.playcount,
+            image_url: row.image_url,
+        })
+        .collect()
+}
+
+fn local_kind(kind: StatsKind) -> LocalTopKind {
+    match kind {
+        StatsKind::Tracks => LocalTopKind::Tracks,
+        StatsKind::Albums => LocalTopKind::Albums,
+        StatsKind::Artists => LocalTopKind::Artists,
+    }
+}
+
+async fn local_profile_and_top(
+    state: &AppState,
+    user_id: i64,
+    period: StatsPeriod,
+    fallback_name: &str,
+) -> Result<(ProfileSummary, Vec<ScrobbleItem>), BoxError> {
+    let since = since_for(period);
+    let (local_summary, local_top) = tokio::try_join!(
+        state.db.local_profile_summary(user_id),
+        state
+            .db
+            .local_top_items(user_id, since, LocalTopKind::Tracks, 5),
+    )?;
+    let summary = ProfileSummary {
+        name: fallback_name.to_owned(),
+        playcount: local_summary.playcount,
+        tracks: local_summary.tracks,
+        albums: local_summary.albums,
+        artists: local_summary.artists,
+        country: None,
     };
-    let Some(client) = state.lastfm.clone() else {
-        bot.send_message(msg.chat.id, i18n::lastfm_disabled(lang))
-            .await?;
-        return Ok(None);
-    };
-    Ok(Some(Context { client, nick, lang }))
+    Ok((summary, map_local_items(local_top)))
 }
 
 /// First level of the `/profile` menu: short labels that fit a phone screen.
@@ -114,16 +158,13 @@ pub async fn handle_collage_menu_callback(
     state: &AppState,
     bot: &Bot,
     query: &CallbackQuery,
+    user: &UserRecord,
     kind: Option<StatsKind>,
     period: StatsPeriod,
 ) -> HandlerResult {
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
-    let user = state
-        .db
-        .ensure_user(query.from.id.0 as i64, Lang::En)
-        .await?;
     // Group opt-in gate, same as the /profile, /collage and genre command paths.
     if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
         bot.send_message(message.chat.id, i18n::private_only(user.lang))
@@ -145,32 +186,65 @@ pub async fn handle_profile(
     bot: &Bot,
     msg: &Message,
     arg: Option<&str>,
-    lang: Lang,
+    user: &UserRecord,
 ) -> HandlerResult {
-    let Some(context) = context(state, bot, msg, lang).await? else {
+    let Some(from) = msg.from.as_ref() else {
+        return Ok(());
+    };
+    let user_id = from.id.0 as i64;
+    let lang = user.lang;
+    let Some(context) = context(bot, msg.chat.id, user_id, user).await? else {
         return Ok(());
     };
     let token = arg
         .and_then(|value| value.split_whitespace().next())
         .unwrap_or("");
     let period = StatsPeriod::parse(token).unwrap_or(StatsPeriod::ThreeMonths);
-    // Both calls hit the same API host; running them together halves the wait.
-    let (summary, top) = tokio::join!(
-        context.client.profile(&context.nick),
-        context
-            .client
-            .top_items(&context.nick, period, StatsKind::Tracks, 5),
-    );
-    let summary = match summary {
-        Ok(summary) => summary,
-        Err(error) => {
-            warn!(%error, "last.fm profile lookup failed");
-            bot.send_message(msg.chat.id, i18n::collage_failed(lang))
-                .await?;
-            return Ok(());
+
+    let fallback_name = Some(from.full_name())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if lang == Lang::Uk {
+                "Твоя бібліотека".to_owned()
+            } else {
+                "Your library".to_owned()
+            }
+        });
+
+    let lb_result = if let Some(nick) = context.nick.as_deref() {
+        let (summary_res, top_res) = tokio::join!(
+            state.listenbrainz.profile(nick),
+            state
+                .listenbrainz
+                .top_items(nick, period, StatsKind::Tracks, 5),
+        );
+        match summary_res {
+            Ok(summary) => {
+                let top = top_res.unwrap_or_default();
+                (summary.playcount > 0 || !top.is_empty()).then_some((summary, top))
+            }
+            Err(error) => {
+                warn!(%error, nick, "listenbrainz profile lookup failed; trying local fallback");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (summary, top) = match lb_result {
+        Some(pair) => pair,
+        None => {
+            let (local_summary, local_top) =
+                local_profile_and_top(state, user_id, period, &fallback_name).await?;
+            if local_summary.playcount == 0 {
+                bot.send_message(msg.chat.id, i18n::lastfm_not_connected(lang))
+                    .await?;
+                return Ok(());
+            }
+            (local_summary, local_top)
         }
     };
-    let top = top.unwrap_or_default();
     let top_lines: Vec<String> = top
         .iter()
         .enumerate()
@@ -220,9 +294,14 @@ pub async fn handle_collage(
     bot: &Bot,
     msg: &Message,
     arg: Option<&str>,
-    lang: Lang,
+    user: &UserRecord,
 ) -> HandlerResult {
-    let Some(context) = context(state, bot, msg, lang).await? else {
+    let Some(from) = msg.from.as_ref() else {
+        return Ok(());
+    };
+    let user_id = from.id.0 as i64;
+    let lang = user.lang;
+    let Some(context) = context(bot, msg.chat.id, user_id, user).await? else {
         return Ok(());
     };
     let tokens: Vec<&str> = arg.unwrap_or("").split_whitespace().collect();
@@ -256,21 +335,34 @@ async fn send_collage(
     grid: u8,
     period: StatsPeriod,
 ) -> HandlerResult {
-    let items: Vec<ScrobbleItem> = context
-        .client
-        .top_items(
-            &context.nick,
-            period,
-            kind,
-            usize::from(grid) * usize::from(grid),
-        )
-        .await
-        .unwrap_or_default();
+    let limit = usize::from(grid) * usize::from(grid);
+    let mut items: Vec<ScrobbleItem> = if let Some(nick) = context.nick.as_deref() {
+        state
+            .listenbrainz
+            .top_items(nick, period, kind, limit)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if items.is_empty() {
+        let local = state
+            .db
+            .local_top_items(
+                context.user_id,
+                since_for(period),
+                local_kind(kind),
+                limit as i64,
+            )
+            .await?;
+        items = map_local_items(local);
+    }
     if items.is_empty() {
         bot.send_message(chat, i18n::collage_failed(context.lang))
             .await?;
         return Ok(());
     }
+    let _collage_permit = state.collage_sem.acquire().await;
     // Last.fm artwork is used when real; its grey-star placeholder is filtered
     // out in the client, in which case the public Deezer catalog is asked for
     // the actual cover. Unique queries and unique URLs are each resolved once,
@@ -281,7 +373,6 @@ async fn send_collage(
         StatsKind::Albums => ArtworkKind::Album,
         StatsKind::Artists => ArtworkKind::Artist,
     };
-    let mut urls: Vec<Option<String>> = items.iter().map(|item| item.image_url.clone()).collect();
     let query_for = |item: &ScrobbleItem| match kind {
         StatsKind::Artists => item.name.clone(),
         StatsKind::Tracks | StatsKind::Albums => format!(
@@ -292,8 +383,41 @@ async fn send_collage(
     };
 
     let mut pending: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+    let mut url_targets: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut started_urls: HashSet<String> = HashSet::new();
+    let mut downloads = JoinSet::new();
+    let download_semaphore = Arc::new(Semaphore::new(COVER_PARALLELISM));
+
+    let spawn_download = |downloads: &mut JoinSet<Option<(String, Vec<u8>)>>, url: String| {
+        let client = state.http.clone();
+        let semaphore = download_semaphore.clone();
+        downloads.spawn(async move {
+            let _permit = semaphore.acquire().await.ok()?;
+            let bytes = http::fetch_bytes(&client, &url, MAX_COVER_BYTES).await?;
+            // Empty/1x1 responses are not useful covers; let the cell fall
+            // back to the plain dark placeholder.
+            if bytes.len() <= 512 {
+                return None;
+            }
+            let bytes = if bytes.len() > 64 * 1024 {
+                tokio::task::spawn_blocking(move || {
+                    collage::downscale_cover(&bytes, 210).unwrap_or(bytes)
+                })
+                .await
+                .ok()?
+            } else {
+                bytes
+            };
+            Some((url, bytes))
+        });
+    };
+
     for (index, item) in items.iter().enumerate() {
-        if urls[index].is_some() {
+        if let Some(url) = &item.image_url {
+            url_targets.entry(url.clone()).or_default().push(index);
+            if started_urls.insert(url.clone()) {
+                spawn_download(&mut downloads, url.clone());
+            }
             continue;
         }
         let query = query_for(item);
@@ -309,8 +433,11 @@ async fn send_collage(
     let resolve_semaphore = Arc::new(Semaphore::new(COVER_PARALLELISM));
     for (cache_key, (query, indexes)) in pending {
         if let Some(cached) = state.artwork_cache.get(&cache_key).await {
-            for index in indexes {
-                urls[index] = cached.clone();
+            if let Some(url) = cached {
+                url_targets.entry(url.clone()).or_default().extend(indexes);
+                if started_urls.insert(url.clone()) {
+                    spawn_download(&mut downloads, url);
+                }
             }
             continue;
         }
@@ -327,38 +454,22 @@ async fn send_collage(
         });
     }
     while let Some(result) = resolves.join_next().await {
-        if let Ok(Some((indexes, resolved))) = result {
-            for index in indexes {
-                urls[index] = resolved.clone();
+        if let Ok(Some((indexes, Some(url)))) = result {
+            url_targets.entry(url.clone()).or_default().extend(indexes);
+            if started_urls.insert(url.clone()) {
+                spawn_download(&mut downloads, url);
             }
         }
     }
 
-    let mut by_url: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, url) in urls.into_iter().enumerate() {
-        if let Some(url) = url {
-            by_url.entry(url).or_default().push(index);
-        }
-    }
     let mut covers: Vec<Option<Arc<[u8]>>> = vec![None; items.len()];
-    let mut downloads = JoinSet::new();
-    let download_semaphore = Arc::new(Semaphore::new(COVER_PARALLELISM));
-    for (url, indexes) in by_url {
-        let client = state.http.clone();
-        let semaphore = download_semaphore.clone();
-        downloads.spawn(async move {
-            let _permit = semaphore.acquire().await.ok()?;
-            let bytes = http::fetch_bytes(&client, &url, MAX_COVER_BYTES).await?;
-            // Empty/1x1 responses are not useful covers; let the cell fall back
-            // to the plain dark placeholder.
-            (bytes.len() > 512).then_some((indexes, bytes))
-        });
-    }
     while let Some(result) = downloads.join_next().await {
-        if let Ok(Some((indexes, bytes))) = result {
+        if let Ok(Some((url, bytes))) = result {
             let shared: Arc<[u8]> = bytes.into();
-            for index in indexes {
-                covers[index] = Some(shared.clone());
+            if let Some(indexes) = url_targets.get(&url) {
+                for &index in indexes {
+                    covers[index] = Some(shared.clone());
+                }
             }
         }
     }
@@ -501,13 +612,13 @@ pub async fn handle_genres(
     bot: &Bot,
     msg: &Message,
     arg: Option<&str>,
-    lang: Lang,
+    user: &UserRecord,
 ) -> HandlerResult {
     let Some(from) = msg.from.as_ref() else {
         return Ok(());
     };
     let user_id = from.id.0 as i64;
-    let user = state.db.ensure_user(user_id, lang).await?;
+    let lang = user.lang;
     if !user.genre_analysis {
         bot.send_message(msg.chat.id, i18n::genre_chart_disabled(lang))
             .await?;
@@ -531,7 +642,7 @@ pub async fn handle_genres(
         .iter()
         .find_map(|value| StatsPeriod::parse(value))
         .unwrap_or(StatsPeriod::Overall);
-    send_genre_chart(state, bot, msg.chat.id, user_id, &user, bars, period).await
+    send_genre_chart(state, bot, msg.chat.id, user_id, user, bars, period).await
 }
 
 async fn send_genre_chart(
@@ -625,14 +736,13 @@ pub async fn handle_genre_chart_callback(
     state: &AppState,
     bot: &Bot,
     query: &CallbackQuery,
+    user: &UserRecord,
     bars: u8,
     period: StatsPeriod,
 ) -> HandlerResult {
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
-    let user_id = query.from.id.0 as i64;
-    let user = state.db.ensure_user(user_id, Lang::En).await?;
     // Group opt-in gate, same as the collage callback and the /genres command.
     if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
         bot.send_message(message.chat.id, i18n::private_only(user.lang))
@@ -643,8 +753,8 @@ pub async fn handle_genre_chart_callback(
         state,
         bot,
         message.chat.id,
-        user_id,
-        &user,
+        query.from.id.0 as i64,
+        user,
         bars.clamp(5, 20),
         period,
     )
@@ -656,24 +766,21 @@ pub async fn handle_collage_callback(
     state: &AppState,
     bot: &Bot,
     query: &CallbackQuery,
+    user: &UserRecord,
     kind: StatsKind,
     grid: u8,
     period: StatsPeriod,
 ) -> HandlerResult {
-    let user_id = query.from.id.0 as i64;
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
-    let user = state.db.ensure_user(user_id, Lang::En).await?;
     // Group opt-in gate, same as the /profile and /collage command path.
     if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
         bot.send_message(message.chat.id, i18n::private_only(user.lang))
             .await?;
         return Ok(());
     }
-    // context() re-checks the lastfm_stats toggle, the nick and the API key
-    // exactly as the command path does before rendering any collage.
-    let Some(context) = context(state, bot, message, user.lang).await? else {
+    let Some(context) = context(bot, message.chat.id, query.from.id.0 as i64, user).await? else {
         return Ok(());
     };
     send_collage(state, bot, message.chat.id, &context, kind, grid, period).await

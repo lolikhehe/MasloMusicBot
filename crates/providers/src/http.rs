@@ -22,30 +22,58 @@ pub fn client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadBoundedError {
+    Transport,
+    TooLarge,
+}
+
+impl std::fmt::Display for ReadBoundedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport => f.write_str("transport error"),
+            Self::TooLarge => f.write_str("response too large"),
+        }
+    }
+}
+
 /// Download a response body with a hard byte ceiling. `reqwest::Response`
 /// buffers the whole body by default, which lets a misbehaving server allocate
 /// far past our limits; streaming in chunks stops at the ceiling instead.
-pub async fn fetch_bytes(client: &reqwest::Client, url: &str, max_bytes: u64) -> Option<Vec<u8>> {
-    let mut response = client.get(url).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
+pub async fn read_bounded(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ReadBoundedError> {
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes)
     {
-        return None;
+        return Err(ReadBoundedError::TooLarge);
     }
     let capacity = response
         .content_length()
-        .unwrap_or(64 * 1024)
+        .unwrap_or(8 * 1024)
+        .min(max_bytes)
         .min(256 * 1024) as usize;
     let mut bytes = Vec::with_capacity(capacity);
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ReadBoundedError::Transport)?
+    {
         if bytes.len() as u64 + chunk.len() as u64 > max_bytes {
-            return None;
+            return Err(ReadBoundedError::TooLarge);
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
+}
+
+pub async fn fetch_bytes(client: &reqwest::Client, url: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    let response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = read_bounded(response, max_bytes).await.ok()?;
     (!bytes.is_empty()).then_some(bytes)
 }

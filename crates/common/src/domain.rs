@@ -1,7 +1,6 @@
 //! Core value types shared by the bot, providers, cache and downloader.
 
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
@@ -53,6 +52,22 @@ impl Lang {
         }
     }
 
+    /// ISO language subdomain used for `<lang>.wikipedia.org`.
+    pub const fn wiki_code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Uk => "uk",
+            Self::Pl => "pl",
+            Self::De => "de",
+            Self::Cn => "zh",
+            Self::Jp => "ja",
+            Self::Fr => "fr",
+            Self::Nl => "nl",
+            Self::Cz => "cs",
+            Self::Be => "be",
+        }
+    }
+
     /// Label shown in the language submenu, in that language itself.
     pub const fn native_name(self) -> &'static str {
         match self {
@@ -70,7 +85,15 @@ impl Lang {
     }
 
     pub fn from_code(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
+        let trimmed = value.trim();
+        let mut buf = [0u8; 16];
+        if trimmed.len() > buf.len() || !trimmed.is_ascii() {
+            return None;
+        }
+        for (dst, src) in buf.iter_mut().zip(trimmed.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match std::str::from_utf8(&buf[..trimmed.len()]).ok()? {
             "en" | "english" => Some(Self::En),
             "uk" | "ua" | "ukrainian" => Some(Self::Uk),
             "pl" | "polish" => Some(Self::Pl),
@@ -89,18 +112,16 @@ impl Lang {
     /// back to `fallback` when unknown (spec §9 етап 6: мова з налаштувань,
     /// за відсутності — з language_code Telegram).
     pub fn from_telegram_hint(code: Option<&str>, fallback: Self) -> Self {
-        match code {
-            Some(value) => {
-                let value = value.trim().to_ascii_lowercase();
-                if value.starts_with("uk") || value.starts_with("ru") {
-                    Self::Uk
-                } else if value.starts_with("en") {
-                    Self::En
-                } else {
-                    Self::from_code(&value).unwrap_or(fallback)
-                }
-            }
-            None => fallback,
+        let Some(value) = code.map(str::trim).filter(|s| !s.is_empty()) else {
+            return fallback;
+        };
+        let prefix2 = value.as_bytes().get(..2);
+        if prefix2.is_some_and(|p| p.eq_ignore_ascii_case(b"uk") || p.eq_ignore_ascii_case(b"ru")) {
+            Self::Uk
+        } else if prefix2.is_some_and(|p| p.eq_ignore_ascii_case(b"en")) {
+            Self::En
+        } else {
+            Self::from_code(value).unwrap_or(fallback)
         }
     }
 }
@@ -179,7 +200,15 @@ impl FromStr for Provider {
     type Err = ();
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.trim().to_ascii_lowercase().as_str() {
+        let trimmed = value.trim();
+        let mut buf = [0u8; 16];
+        if trimmed.len() > buf.len() || !trimmed.is_ascii() {
+            return Err(());
+        }
+        for (dst, src) in buf.iter_mut().zip(trimmed.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match std::str::from_utf8(&buf[..trimmed.len()]).map_err(|_| ())? {
             "youtube" | "yt" => Ok(Self::YouTube),
             "youtube_music" | "youtube-music" | "ytmusic" | "ytm" => Ok(Self::YouTubeMusic),
             "soundcloud" | "sc" => Ok(Self::SoundCloud),
@@ -222,7 +251,7 @@ pub struct TrackMeta {
     pub album: Option<String>,
     pub duration_secs: Option<u32>,
     pub thumbnail_url: Option<String>,
-    /// Genre names as reported by the source (yt-dlp / Deezer / iTunes);
+    /// Genre names as reported by the source (ytdlprs / Deezer / iTunes);
     /// empty when the source does not provide them.
     #[serde(default)]
     pub genres: Vec<String>,
@@ -242,46 +271,38 @@ impl TrackMeta {
     /// that downloaded video titles often carry ("Artist - Title",
     /// "Artist Title") so the chat doesn't show the name twice.
     pub fn without_artist_prefix(&self) -> Self {
-        match self.stripped_title() {
-            Cow::Borrowed(_) => self.clone(),
-            Cow::Owned(title) => {
-                let mut meta = self.clone();
-                meta.title = title;
-                meta
-            }
+        let stripped = self.stripped_title();
+        if stripped.len() == self.title.len() {
+            self.clone()
+        } else {
+            let mut meta = self.clone();
+            meta.title = stripped.to_owned();
+            meta
         }
     }
 
     /// Borrowing variant of [`Self::without_artist_prefix`] for send paths that
     /// only need the title. Avoids cloning the whole metadata (including the
     /// genre vector) on every cached delivery.
-    pub fn stripped_title(&self) -> Cow<'_, str> {
+    pub fn stripped_title(&self) -> &str {
         const SEPARATORS: &str = "-–—:|•/\\";
         let title = self.title.trim();
-        let artist = self
+        let Some(artist) = self
             .performer
             .as_deref()
             .map(str::trim)
-            .filter(|artist| !artist.is_empty());
-        let Some(artist) = artist else {
-            return Cow::Borrowed(&self.title);
+            .filter(|artist| !artist.is_empty())
+        else {
+            return &self.title;
         };
-        let artist_len = artist.chars().count();
-        if title.chars().count() <= artist_len
-            || !title.to_lowercase().starts_with(&artist.to_lowercase())
-        {
-            return Cow::Borrowed(&self.title);
-        }
-        let rest: String = title.chars().skip(artist_len).collect();
-        let rest = rest
+        let Some(after_prefix) = strip_prefix_case_insensitive(title, artist) else {
+            return &self.title;
+        };
+        let rest = after_prefix
             .trim_start()
             .trim_start_matches(|ch| SEPARATORS.contains(ch))
             .trim_start();
-        if rest.is_empty() {
-            Cow::Borrowed(&self.title)
-        } else {
-            Cow::Owned(rest.to_owned())
-        }
+        if rest.is_empty() { &self.title } else { rest }
     }
 
     pub fn search_query(&self) -> String {
@@ -297,27 +318,33 @@ impl TrackMeta {
     /// the exact album title (when known) and genre hashtags. Language
     /// neutral on purpose. `None` when there is nothing to show.
     pub fn tags_caption(&self) -> Option<String> {
-        let mut lines: Vec<String> = Vec::new();
-        if let Some(album) = self
+        let album = self
             .album
             .as_deref()
             .map(str::trim)
-            .filter(|a| !a.is_empty())
-        {
-            lines.push(format!("💿 {album}"));
-            // A blank line keeps the album title visually separate from the
-            // hashtag block in Telegram's caption rendering.
-            lines.push(String::new());
+            .filter(|a| !a.is_empty());
+        let mut out = String::new();
+        if let Some(album) = album {
+            out.push_str("💿 ");
+            out.push_str(album);
         }
-        let tags = self.hashtags(8);
-        if !tags.is_empty() {
-            lines.push(tags.join(" "));
+        let mut first_tag = true;
+        for genre in self.genres.iter().take(8) {
+            let before = out.len();
+            if first_tag {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+            } else {
+                out.push(' ');
+            }
+            if push_genre_hashtag(&mut out, genre) {
+                first_tag = false;
+            } else {
+                out.truncate(before);
+            }
         }
-        if lines.is_empty() {
-            None
-        } else {
-            Some(lines.join("\n"))
-        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// Up to `max` genre hashtags, in source order. Shared by the full tags
@@ -326,40 +353,69 @@ impl TrackMeta {
         self.genres
             .iter()
             .take(max)
-            .filter_map(|genre| genre_hashtag(genre))
+            .filter_map(|genre| {
+                let mut tag = String::with_capacity(genre.len() + 1);
+                push_genre_hashtag(&mut tag, genre).then_some(tag)
+            })
             .collect()
     }
 }
 
+fn strip_prefix_case_insensitive<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_ascii() {
+        let len = prefix.len();
+        let head = haystack.as_bytes().get(..len)?;
+        return head
+            .eq_ignore_ascii_case(prefix.as_bytes())
+            .then(|| &haystack[len..]);
+    }
+    let mut h_iter = haystack.char_indices();
+    for p_ch in prefix.chars() {
+        let (_, h_ch) = h_iter.next()?;
+        if !h_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let end = h_iter.next().map_or(haystack.len(), |(idx, _)| idx);
+    Some(&haystack[end..])
+}
+
 /// Sanitize a genre name into a readable Telegram hashtag: split on any
 /// separator, title-case each word (`alternative rock` → `#AlternativeRock`).
-fn genre_hashtag(genre: &str) -> Option<String> {
+fn push_genre_hashtag(out: &mut String, genre: &str) -> bool {
     if genre.trim().eq_ignore_ascii_case("r&b") {
-        return Some("#RnB".to_owned());
+        out.push_str("#RnB");
+        return true;
     }
-    let cleaned: String = genre
+    let start_len = out.len();
+    out.push('#');
+    let mut wrote_word = false;
+    for word in genre
         .split(|character: char| !character.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(|word| {
-            let mut characters = word.chars();
-            match characters.next() {
-                Some(first) => {
-                    first.to_uppercase().collect::<String>() + &characters.as_str().to_lowercase()
-                }
-                None => String::new(),
+    {
+        wrote_word = true;
+        let mut characters = word.chars();
+        if let Some(first) = characters.next() {
+            for ch in first.to_uppercase() {
+                out.push(ch);
             }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        None
+            for ch in characters.flat_map(char::to_lowercase) {
+                out.push(ch);
+            }
+        }
+    }
+    if !wrote_word {
+        out.truncate(start_len);
+        false
     } else {
-        Some(format!("#{cleaned}"))
+        true
     }
 }
 
-/// Last.fm tags include a lot of user noise ("seen live", "favorites", ...).
-/// Drop it, de-duplicate case-insensitively, preserve source order, and keep at
-/// most `max` useful genres.
+/// Community tags include a lot of non-genre noise ("seen live", countries,
+/// "_private tag 1", ...). Drop it, de-duplicate case-insensitively, preserve
+/// source order, and keep at most `max` useful genres.
 pub fn clean_genres(tags: Vec<String>, max: usize) -> Vec<String> {
     const NOISE: &[&str] = &[
         "seen live",
@@ -382,21 +438,48 @@ pub fn clean_genres(tags: Vec<String>, max: usize) -> Vec<String> {
         "my top",
         "top",
         "chill",
+        "uk",
+        "usa",
+        "us",
+        "american",
+        "british",
+        "english",
+        "german",
+        "french",
+        "swedish",
+        "finnish",
+        "ukrainian",
+        "polish",
+        "japanese",
+        "dutch",
+        "canadian",
+        "australian",
+        "russian",
+        "norwegian",
+        "italian",
+        "spanish",
+        "rock groups",
+        "bands",
+        "male vocalists",
+        "female vocalists",
+        "the lost generation",
     ];
-    let mut result: Vec<String> = Vec::new();
+    let mut result: Vec<String> = Vec::with_capacity(max.min(tags.len()));
     for tag in tags {
-        let tag = tag.trim().to_owned();
-        let lowered = tag.to_lowercase();
-        if tag.is_empty()
-            || tag.chars().count() > 30
-            || NOISE.contains(&lowered.as_str())
+        let trimmed = tag.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('_')
+            || trimmed.chars().count() > 30
+            || NOISE
+                .iter()
+                .any(|noise| noise.eq_ignore_ascii_case(trimmed))
             || result
                 .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(&tag))
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
         {
             continue;
         }
-        result.push(tag);
+        result.push(trimmed.to_owned());
         if result.len() >= max {
             break;
         }
@@ -404,7 +487,7 @@ pub fn clean_genres(tags: Vec<String>, max: usize) -> Vec<String> {
     result
 }
 
-/// What yt-dlp should be pointed at. URLs are validated by the provider layer;
+/// What ytdlprs should be pointed at. URLs are validated by the provider layer;
 /// `Search` is passed as a `ytsearch1:` pseudo-URL, `SoundCloudSearch` as
 /// `scsearch1:` — the alternative-source fallback uses it when YouTube refuses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

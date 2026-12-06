@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ins AS (\n                 INSERT INTO download_jobs\n                     (id, user_id, kind, status, payload, created_at, updated_at)\n                 VALUES ($1, $2, $3, 'queued', $4, $5, $5)\n                 ON CONFLICT DO NOTHING\n                 RETURNING id\n             ),\n             n AS MATERIALIZED (\n                 SELECT pg_notify('new_job', id) FROM ins\n             )\n             SELECT EXISTS (SELECT 1 FROM n)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8f30c2834654b2af9d96ccab728c51aba2d2a0a1198a50f6c4817134c4fe83d5"
+}

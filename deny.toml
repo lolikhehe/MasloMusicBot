@@ -9,12 +9,6 @@ ignore = [
     "RUSTSEC-2024-0436",
     # proc-macro-error2 (via teloxide → aquamarine) — unmaintained; no safe upgrade available.
     "RUSTSEC-2026-0173",
-    # libsqlite3-sys (via sqlx-sqlite 0.9, pinned <0.38) — SQLite older than 3.54.0.
-    # Attack vector is a maliciously crafted -wal database file; our database is
-    # app-owned and single-tenant, never attacker-controlled. Fix requires sqlx
-    # to widen its libsqlite3-sys range (0.40 bundles SQLite 3.54.1). Re-check on
-    # every sqlx upgrade.
-    "RUSTSEC-2026-0459",
 ]
 
 [licenses]

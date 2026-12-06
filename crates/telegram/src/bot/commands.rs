@@ -9,16 +9,11 @@ use common::error::HandlerResult;
 use common::i18n;
 use providers::key_from_input;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::time::Duration;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, ParseMode};
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tracing::warn;
 
-/// Simultaneous artwork resolutions for `/similar` (mirrors the collage path).
-const COVER_PARALLELISM: usize = 6;
 /// Albums shown per `/albums` page.
 const ALBUMS_PER_PAGE: u32 = 10;
 
@@ -164,12 +159,12 @@ pub enum Command {
     Ban(Option<i64>),
     Unban(Option<i64>),
     Purge(Option<String>),
-    /// `/lastfm` — show status; `/lastfm <nick>` — connect; `/lastfm off` — disconnect.
-    LastFm(Option<String>),
+    /// `/lb` — show status; `/lb <nick>` — connect ListenBrainz; `/lb off` — disconnect.
+    ListenBrainz(Option<String>),
     /// `/alb <name>` — search public album catalogs (Deezer / Apple Music) and
     /// download the chosen album track by track.
     AlbumSearch(Option<String>),
-    /// `/profile` / `/lastfmstats [period]` — Last.fm scrobble summary.
+    /// `/profile` / `/lbstats` [period] — listening summary (ListenBrainz or local library).
     Profile(Option<String>),
     /// `/collage <tracks|albums|artists> [NxN] [period]` — PNG chart.
     Collage(Option<String>),
@@ -243,9 +238,13 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<Command> {
         "help" => Command::Help,
         "settings" => Command::Settings,
         "stats" => Command::Stats,
-        "lastfm" => Command::LastFm((!args.is_empty()).then_some(args)),
+        "listenbrainz" | "lb" | "lastfm" => {
+            Command::ListenBrainz((!args.is_empty()).then_some(args))
+        }
         "alb" => Command::AlbumSearch((!args.is_empty()).then_some(args)),
-        "profile" | "lastfmstats" => Command::Profile((!args.is_empty()).then_some(args)),
+        "profile" | "lbstats" | "lastfmstats" => {
+            Command::Profile((!args.is_empty()).then_some(args))
+        }
         "collage" => Command::Collage((!args.is_empty()).then_some(args)),
         "import" => Command::Import((!args.is_empty()).then_some(args)),
         "genres" | "genre" | "analysis" | "жанри" | "аналітика" => {
@@ -529,88 +528,87 @@ pub async fn handle_command(
             state.db.set_banned(target, false).await?;
             send_plain(bot, msg.chat.id, i18n::ban_ok(lang, target, false)).await?;
         }
-        Command::LastFm(arg) => {
-            if state.config.lastfm_api_key.is_none() {
-                send_plain(bot, msg.chat.id, i18n::lastfm_disabled(lang)).await?;
-                return Ok(());
+        Command::ListenBrainz(arg) => match arg.as_deref() {
+            None => {
+                let text = i18n::lastfm_status(lang, user_record.lastfm_user.as_deref());
+                send_plain(bot, msg.chat.id, text).await?;
             }
-            match arg.as_deref() {
-                None => {
-                    let text = i18n::lastfm_status(lang, user_record.lastfm_user.as_deref());
-                    send_plain(bot, msg.chat.id, text).await?;
+            Some(value) => {
+                let value = value.trim();
+                if matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "off" | "reset" | "none"
+                ) {
+                    state.db.set_lastfm_user(user_id, None).await?;
+                    send_plain(bot, msg.chat.id, i18n::lastfm_disconnected(lang)).await?;
+                    return Ok(());
                 }
-                Some(value) => {
-                    let value = value.trim();
-                    if matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "off" | "reset" | "none"
-                    ) {
-                        state.db.set_lastfm_user(user_id, None).await?;
-                        send_plain(bot, msg.chat.id, i18n::lastfm_disconnected(lang)).await?;
-                        return Ok(());
+                if !is_valid_listenbrainz_username(value) {
+                    send_plain(bot, msg.chat.id, i18n::lastfm_invalid(lang)).await?;
+                    return Ok(());
+                }
+                match state.listenbrainz.now_playing(value).await {
+                    Ok(Some(now)) => {
+                        state.db.set_lastfm_user(user_id, Some(value)).await?;
+                        let title = now.meta.display_title();
+                        send_plain(
+                            bot,
+                            msg.chat.id,
+                            i18n::lastfm_connected_track(lang, value, &title),
+                        )
+                        .await?;
                     }
-                    if !is_valid_lastfm_username(value) {
-                        send_plain(bot, msg.chat.id, i18n::lastfm_invalid(lang)).await?;
-                        return Ok(());
+                    Ok(None) => {
+                        state.db.set_lastfm_user(user_id, Some(value)).await?;
+                        send_plain(bot, msg.chat.id, i18n::lastfm_no_activity(lang, value)).await?;
                     }
-                    // Live check through the operator's API key: don't save
-                    // nicks that Last.fm can't resolve.
-                    let Some(client) = state.lastfm.as_ref() else {
+                    Err(common::error::DownloadError::NotFound) => {
+                        send_plain(bot, msg.chat.id, i18n::lastfm_not_found(lang)).await?;
+                    }
+                    Err(error) => {
+                        warn!(%error, nick = value, "listenbrainz lookup failed at connect time");
                         send_plain(bot, msg.chat.id, i18n::lastfm_disabled(lang)).await?;
-                        return Ok(());
-                    };
-                    match client.now_playing(value).await {
-                        Ok(Some(now)) => {
-                            state.db.set_lastfm_user(user_id, Some(value)).await?;
-                            let title = now.meta.display_title();
-                            send_plain(
-                                bot,
-                                msg.chat.id,
-                                i18n::lastfm_connected_track(lang, value, &title),
-                            )
-                            .await?;
-                        }
-                        Ok(None) => {
-                            state.db.set_lastfm_user(user_id, Some(value)).await?;
-                            send_plain(bot, msg.chat.id, i18n::lastfm_no_activity(lang, value))
-                                .await?;
-                        }
-                        Err(error) => {
-                            warn!(%error, nick = value, "lastfm rejected the nick at connect time");
-                            send_plain(bot, msg.chat.id, i18n::lastfm_not_found(lang)).await?;
-                        }
                     }
                 }
             }
-        }
+        },
         Command::Profile(period) => {
             if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
                 send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
                 return Ok(());
             }
-            crate::bot::stats::handle_profile(state, bot, msg, period.as_deref(), lang).await?;
+            crate::bot::stats::handle_profile(state, bot, msg, period.as_deref(), &user_record)
+                .await?;
         }
         Command::Collage(args) => {
             if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
                 send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
                 return Ok(());
             }
-            crate::bot::stats::handle_collage(state, bot, msg, args.as_deref(), lang).await?;
+            crate::bot::stats::handle_collage(state, bot, msg, args.as_deref(), &user_record)
+                .await?;
         }
         Command::Import(content) => {
             if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
                 send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
                 return Ok(());
             }
-            crate::bot::import::handle_import_args(state, bot, msg, content.as_deref(), lang)
-                .await?;
+            crate::bot::import::handle_import_args(
+                state,
+                bot,
+                msg,
+                content.as_deref(),
+                &user_record,
+            )
+            .await?;
         }
         Command::GenreStats(args) => {
             if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
                 send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
                 return Ok(());
             }
-            crate::bot::stats::handle_genres(state, bot, msg, args.as_deref(), lang).await?;
+            crate::bot::stats::handle_genres(state, bot, msg, args.as_deref(), &user_record)
+                .await?;
         }
         Command::Lyrics(query) => {
             crate::bot::lyrics::handle_lyrics(state, bot, msg, query, lang).await?;
@@ -673,21 +671,33 @@ pub async fn handle_command(
                 return Ok(());
             };
             let body = crate::bot::handlers::escape_html(text.trim());
-            let mut sent = 0usize;
-            let mut failed = 0usize;
-            for (target, _) in state.db.active_user_ids().await? {
-                // `body` is already escaped; send_plain would see no literal '<'
-                // and render the entities as text. Keep Html mode explicitly.
-                match crate::bot::send::send_html(bot, ChatId(target), body.clone()).await {
-                    Ok(_) => sent += 1,
-                    Err(error) => {
-                        failed += 1;
-                        warn!(%error, user_id = target, "broadcast delivery failed");
+            let targets = state.db.active_user_ids().await?;
+            let bot = bot.clone();
+            let admin_chat = msg.chat.id;
+            tokio::spawn(async move {
+                let mut sent = 0usize;
+                let mut failed = 0usize;
+                let total = targets.len();
+                for (index, (target, _)) in targets.into_iter().enumerate() {
+                    // `body` is already escaped; send_plain would see no literal '<'
+                    // and render the entities as text. Keep Html mode explicitly.
+                    match crate::bot::send::send_html(&bot, ChatId(target), body.clone()).await {
+                        Ok(_) => sent += 1,
+                        Err(error) => {
+                            failed += 1;
+                            warn!(%error, user_id = target, "broadcast delivery failed");
+                        }
+                    }
+                    if index + 1 < total {
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            }
-            send_plain(bot, msg.chat.id, i18n::broadcast_result(lang, sent, failed)).await?;
+                if let Err(error) =
+                    send_plain(&bot, admin_chat, i18n::broadcast_result(lang, sent, failed)).await
+                {
+                    warn!(%error, "could not deliver broadcast summary");
+                }
+            });
         }
         Command::Queue => {
             if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
@@ -695,13 +705,18 @@ pub async fn handle_command(
                 return Ok(());
             }
             let jobs = state.db.list_jobs(user_id, 10).await?;
+            let has_queued = jobs.iter().any(|(_, _, status, _)| status == "queued");
             // ETA from the speed published by the worker; a 3-minute, 192 kbps
             // track stands in for the average queued job.
-            let avg_secs = state
-                .db
-                .read_download_speed()
-                .await?
-                .map(|bps| downloader::manager::estimate_secs_from_bps(180, 192, bps));
+            let avg_secs = if has_queued {
+                state
+                    .db
+                    .read_download_speed()
+                    .await?
+                    .map(|bps| downloader::manager::estimate_secs_from_bps(180, 192, bps))
+            } else {
+                None
+            };
             let active = jobs
                 .iter()
                 .filter(|(_, _, status, _)| matches!(status.as_str(), "downloading" | "uploading"))
@@ -745,8 +760,10 @@ pub async fn handle_command(
             send_plain(bot, msg.chat.id, i18n::cancel_result(lang, ok)).await?;
         }
         Command::Stop => {
-            let jobs = state.db.cancel_all_jobs_for_user(user_id).await?;
-            let prompts = state.db.clear_user_selections(user_id).await?;
+            let (jobs, prompts) = tokio::try_join!(
+                state.db.cancel_all_jobs_for_user(user_id),
+                state.db.clear_user_selections(user_id),
+            )?;
             send_plain(bot, msg.chat.id, i18n::stop_result(lang, jobs, prompts)).await?;
         }
         Command::Convert(format) => {
@@ -811,11 +828,8 @@ pub async fn handle_command(
                     bot,
                     msg.chat.id,
                     request,
-                    user_record.quality,
                     user_id,
-                    user_record.tags_enabled,
-                    user_record.hq_cover,
-                    user_record.genre_analysis,
+                    &user_record,
                 )
                 .await;
                 if let Some(handle) = &countdown {
@@ -913,11 +927,11 @@ pub async fn handle_command(
                     Vec::new()
                 }
             };
-            let listens = state.db.count_listens(user_id, 0).await.unwrap_or(0);
             if recs.is_empty() {
                 crate::bot::send::send_html(bot, msg.chat.id, i18n::recs_empty(lang)).await?;
                 return Ok(());
             }
+            let listens = state.db.count_listens(user_id, 0).await.unwrap_or(0);
             let header = format!(
                 "{}\n{}",
                 i18n::recs_header(lang),
@@ -978,18 +992,12 @@ pub async fn handle_command(
                 send_plain(bot, msg.chat.id, i18n::similar_usage(lang)).await?;
                 return Ok(());
             };
-            // Give immediate feedback: uncached Last.fm + artwork lookups can
-            // take ~12 s, so show the standard searching placeholder now and
-            // replace it with the result below.
             let progress = bot.send_message(msg.chat.id, i18n::searching(lang)).await?;
-            let similar = match &state.lastfm {
-                Some(client) => client
-                    .similar_tracks(artist, &cached.meta.title)
-                    .await
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-            if similar.is_empty() {
+            let results = state
+                .manager
+                .similar_tracks(artist, &cached.meta.title, 10)
+                .await;
+            if results.is_empty() {
                 let _ = crate::bot::handlers::edit_html(
                     bot,
                     msg.chat.id,
@@ -998,65 +1006,6 @@ pub async fn handle_command(
                 )
                 .await;
                 return Ok(());
-            }
-            // Delivery only downloads a cover when the request carries
-            // thumbnail_url (search picks always do); Last.fm gives us no
-            // images, so resolve each similar track through the Deezer catalog.
-            // Resolve them in parallel: sequential lookups cost 6 s each and
-            // used to stall /similar for up to a minute. Collect by index so
-            // the button order stays deterministic.
-            let queries: Vec<String> = similar
-                .iter()
-                .map(|(artist, title)| format!("{artist} {title}"))
-                .collect();
-            let mut results: Vec<common::domain::SearchResult> = similar
-                .iter()
-                .zip(&queries)
-                .map(|((artist, title), query)| common::domain::SearchResult {
-                    key: common::domain::TrackKey::new(format!("similar:{artist} - {title}")),
-                    provider: common::domain::Provider::YouTube,
-                    source_url: String::new(),
-                    meta: common::domain::TrackMeta {
-                        title: title.clone(),
-                        performer: Some(artist.clone()),
-                        thumbnail_url: None,
-                        ..Default::default()
-                    },
-                    target: common::domain::DownloadTarget::Search(query.clone()),
-                })
-                .collect();
-            let mut resolves = JoinSet::new();
-            let resolve_semaphore = Arc::new(Semaphore::new(COVER_PARALLELISM));
-            for (index, query) in queries.iter().enumerate() {
-                let cache_key = format!(
-                    "{}:{}",
-                    providers::external::ArtworkKind::Track.as_str(),
-                    query.trim().to_lowercase()
-                );
-                if let Some(cached) = state.artwork_cache.get(&cache_key).await {
-                    results[index].meta.thumbnail_url = cached;
-                    continue;
-                }
-                let state = state.clone();
-                let semaphore = resolve_semaphore.clone();
-                let query = query.clone();
-                resolves.spawn(async move {
-                    let _permit = semaphore.acquire().await.ok()?;
-                    let resolved = state
-                        .manager
-                        .artwork_url(providers::external::ArtworkKind::Track, &query)
-                        .await;
-                    state
-                        .artwork_cache
-                        .insert(cache_key, resolved.clone())
-                        .await;
-                    Some((index, resolved))
-                });
-            }
-            while let Some(joined) = resolves.join_next().await {
-                if let Ok(Some((index, resolved))) = joined {
-                    results[index].meta.thumbnail_url = resolved;
-                }
             }
             let keys: Vec<String> = results
                 .iter()
@@ -1416,12 +1365,14 @@ fn eta_minutes(avg_secs: f64, active: u32, queued_position: u32) -> u32 {
     ((avg_secs * f64::from(active + queued_position) / 60.0).ceil() as u64).max(1) as u32
 }
 
-/// Last.fm usernames: 2–15 chars, latin letters/digits/`_`/`-`.
-fn is_valid_lastfm_username(value: &str) -> bool {
-    (2..=15).contains(&value.len())
+/// ListenBrainz usernames: 1–64 chars, latin letters/digits/`_`/`-`/`.`.
+fn is_valid_listenbrainz_username(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value != "."
+        && value != ".."
         && value
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// `/changelog` shows only the newest release section: the accumulated
@@ -1608,5 +1559,29 @@ mod tests {
             parse_command("/pod https://x/feed.xml", "bot"),
             Some(Command::Podcast(Some("https://x/feed.xml".into())))
         );
+    }
+
+    #[test]
+    fn parses_listenbrainz_and_profile_aliases() {
+        assert_eq!(
+            parse_command("/lb alice", "bot"),
+            Some(Command::ListenBrainz(Some("alice".into())))
+        );
+        assert_eq!(
+            parse_command("/listenbrainz", "bot"),
+            Some(Command::ListenBrainz(None))
+        );
+        assert_eq!(
+            parse_command("/lastfm alice", "bot"),
+            Some(Command::ListenBrainz(Some("alice".into())))
+        );
+        assert_eq!(
+            parse_command("/lbstats 1m", "bot"),
+            Some(Command::Profile(Some("1m".into())))
+        );
+        assert!(is_valid_listenbrainz_username("alice.bob_1-2"));
+        assert!(!is_valid_listenbrainz_username(""));
+        assert!(!is_valid_listenbrainz_username(".."));
+        assert!(!is_valid_listenbrainz_username("bad/user"));
     }
 }

@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
-description = "Telegram music downloader bot on Rust (teloxide + yt-dlp)"
+description = "Telegram music downloader bot on Rust (teloxide + ytdlprs)"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -14,12 +14,13 @@ ab_glyph = "0.2"
 anyhow = "1"
 axum = "0.8"
 dotenvy = "0.15"
+ebur128 = "0.1"
 feed-rs = "1"
 html-escape = "0.2"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.25"
 metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics-exporter-prometheus = { version = "0.18", default-features = false }
 mimalloc = "0.1"
 moka = { version = "0.12", features = ["future"] }
 reqwest = { version = "0.12", default-features = false, features = [
@@ -38,17 +39,34 @@ sqlx = { version = "0.9", default-features = false, features = [
     "migrate",
     "json",
 ] }
+symphonia = { version = "0.5", default-features = false, features = [
+    "aac",
+    "flac",
+    "isomp4",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
 teloxide = { version = "0.17", default-features = false, features = [
-    "macros",
     "rustls",
-    "throttle",
     "tracing",
     "webhooks-axum",
 ] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "time",
+    "sync",
+    "signal",
+    "fs",
+    "io-util",
+    "process",
+] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"

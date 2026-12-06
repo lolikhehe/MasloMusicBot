@@ -16,7 +16,8 @@
 //! answer of a stale query is silently dropped (generation counter).
 
 use crate::bot::handlers::{
-    caption_with_flac_fallback, deliver_track, enrich_tags, prepare_with_flac_fallback, truncate,
+    caption_with_flac_fallback, deliver_track, enrich_tags, fetch_genres, merge_genres,
+    prepare_with_flac_fallback, truncate,
 };
 use crate::bot::send;
 use crate::state::AppState;
@@ -26,6 +27,7 @@ use common::domain::{
 use common::error::HandlerResult;
 use common::i18n;
 use providers::{ParsedInput, parse_input};
+use std::collections::HashMap;
 use teloxide::prelude::*;
 use teloxide::types::{
     ChosenInlineResult, FileId, InlineKeyboardButton, InlineKeyboardMarkup, InlineQuery,
@@ -41,7 +43,11 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
         query.from.language_code.as_deref(),
         state.config.default_lang,
     );
-    let user = state.db.ensure_user(user_id, preferred).await?;
+    let (user_res, allowed_res) = tokio::join!(
+        state.db.ensure_user(user_id, preferred),
+        state.inline_limiter.allow(user_id),
+    );
+    let user = user_res?;
     let lang = user.lang;
 
     if user.banned && !state.config.is_admin(user_id) {
@@ -49,7 +55,7 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
             .await?;
         return Ok(());
     }
-    if !state.inline_limiter.allow(user_id).await? {
+    if !allowed_res? {
         bot.answer_inline_query(query.id.clone(), Vec::new())
             .await?;
         return Ok(());
@@ -61,14 +67,16 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
     // and re-asks the same query with an incremented offset.
     let offset: usize = query.offset.trim().parse().unwrap_or(0);
 
-    let generation = state.bump_inline_generation(user_id).await;
-    let mut generation_rx = state.subscribe_inline_generation(user_id).await;
+    let (generation, mut generation_rx) = state.bump_inline_generation(user_id).await;
+    if *generation_rx.borrow() != generation {
+        info!("stale inline query dropped");
+        return Ok(());
+    }
 
     // With fewer than 2 chars: empty answer — unless the user connected
-    // Last.fm, in which case we propose the (likely) currently playing track
-    // as the single result.
+    // ListenBrainz, in which case we propose the currently playing/recent track.
     let requests: Vec<TrackRequest> = if short {
-        match lastfm_now_playing(&state, &user).await {
+        match listenbrainz_now_playing(&state, &user).await {
             Some(request) => vec![request],
             None => Vec::new(),
         }
@@ -84,13 +92,8 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
         }
     };
 
-    // If the user keeps typing, the next keystroke wakes this branch and the
-    // in-flight search (a yt-dlp subprocess or an HTTP call) is dropped here
-    // instead of running to completion and being discarded.
-    // (Short-circuit: fewer than 2 chars is handled above, without dropping.)
-
     // The user typed more while we were searching; Telegram already knows.
-    if generation != state.inline_generation(user_id).await {
+    if *generation_rx.borrow() != generation {
         info!("stale inline query dropped");
         return Ok(());
     }
@@ -99,15 +102,55 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
         .iter()
         .map(|request| request.key.to_string())
         .collect();
-    let heard = state
-        .db
-        .heard_before(user_id, &keys)
-        .await
-        .unwrap_or_default();
+    let track_keys: Vec<TrackKey> = requests.iter().map(|r| r.key.clone()).collect();
+    let (heard_res, cached_res) = tokio::join!(
+        state.db.heard_before(user_id, &keys),
+        state.db.tracks_for_keys(&track_keys, user.quality),
+    );
+    let heard = heard_res.unwrap_or_default();
+    let mut cached_map: HashMap<TrackKey, CachedTrack> = cached_res?
+        .into_iter()
+        .map(|track| (track.key.clone(), track))
+        .collect();
+
+    let enrich_enabled = user.tags_enabled || user.genre_analysis;
+    let mut caption_tasks = tokio::task::JoinSet::new();
+    let mut cached_by_idx: Vec<Option<CachedTrack>> = Vec::with_capacity(requests.len());
+    for (idx, request) in requests.iter().enumerate() {
+        if let Some(cached) = cached_map.remove(&request.key) {
+            if enrich_enabled {
+                let st = state.clone();
+                let c = cached.clone();
+                caption_tasks.spawn(async move {
+                    let cap = cached_inline_caption(&st, &c, true).await;
+                    (idx, cap)
+                });
+            }
+            cached_by_idx.push(Some(cached));
+        } else {
+            cached_by_idx.push(None);
+        }
+    }
+    let mut captions: HashMap<usize, String> = HashMap::with_capacity(caption_tasks.len());
+    while !caption_tasks.is_empty() {
+        tokio::select! {
+            res = caption_tasks.join_next() => {
+                if let Some(Ok((idx, cap))) = res {
+                    captions.insert(idx, cap);
+                }
+            }
+            _ = generation_rx.changed() => {
+                info!("inline query superseded during caption enrichment");
+                return Ok(());
+            }
+        }
+    }
+
     let page_full = !short && requests.len() >= 10;
+    let keyboard = inline_keyboard(&state, lang);
     let mut results = Vec::with_capacity(requests.len());
     let mut selections: Vec<(String, TrackRequest)> = Vec::with_capacity(requests.len());
-    for request in requests {
+    for (idx, request) in requests.into_iter().enumerate() {
         let selection_id = state.new_selection_id();
         let title = request
             .meta
@@ -118,12 +161,18 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
         // Cached tracks answer instantly with the stored file_id. teloxide's
         // CachedAudio does support a caption, so the compact signature goes out
         // here too — no article + editMessageMedia round trip needed.
-        if let Some(cached) = state.manager.get_cached(&request.key, user.quality).await? {
+        if let Some(cached) = cached_by_idx[idx].take() {
+            // Caption from the cached metadata (richer than search-result
+            // `request.meta`) + Last.fm/iTunes genre enrichment, same as
+            // normal-chat cached delivery.
+            let caption = captions
+                .remove(&idx)
+                .unwrap_or_else(|| compact_caption(&state.bot_username, Some(&cached.meta)));
             let audio = InlineQueryResultCachedAudio::new(
                 selection_id.clone(),
                 FileId(cached.file_id.clone()),
             )
-            .caption(compact_caption(&state, request.meta.as_ref()));
+            .caption(caption);
             selections.push((selection_id, request));
             results.push(InlineQueryResult::CachedAudio(audio));
             continue;
@@ -143,14 +192,16 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
                 if let Some(duration) = meta.duration_secs {
                     parts.push(format_duration(duration));
                 }
-                if heard.contains(&request.key.to_string()) {
+                if heard.contains(request.key.as_str()) {
                     parts.push("↩".to_owned());
                 }
                 parts.join(" • ")
             })
             .filter(|value| !value.is_empty());
 
-        let placeholder = if request.key.as_str().starts_with("lastfm:") {
+        let placeholder = if request.key.as_str().starts_with("lb:")
+            || request.key.as_str().starts_with("lastfm:")
+        {
             i18n::now_playing_inline(lang, &title)
         } else {
             i18n::downloading_track(lang, &title)
@@ -175,7 +226,7 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
         {
             article = article.url(source);
         }
-        article = article.reply_markup(inline_keyboard(&state, lang));
+        article = article.reply_markup(keyboard.clone());
         selections.push((selection_id, request));
         results.push(InlineQueryResult::Article(article));
     }
@@ -205,17 +256,26 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
 
 /// Telegram shows the audio title itself; keep the caption to a few short
 /// lines so inline results stay compact even with many genre tags.
-fn compact_caption(state: &AppState, meta: Option<&TrackMeta>) -> String {
+fn compact_caption(bot_username: &str, meta: Option<&TrackMeta>) -> String {
     match meta {
         Some(meta) => i18n::inline_caption(
             // The artist already rides the audio's performer line; the
             // parenthesized caption line carries the album when known.
             meta.album.as_deref().or(meta.performer.as_deref()),
             &meta.hashtags(8),
-            &state.bot_username,
+            bot_username,
         ),
-        None => i18n::inline_caption(None, &[], &state.bot_username),
+        None => i18n::inline_caption(None, &[], bot_username),
     }
+}
+
+/// Compact inline caption for a cached track: render `cached.meta` and, when
+/// the user opted into tags / the genre analyzer, merge in Last.fm/iTunes
+/// genres — the same `enrich_tags` step normal-chat cached delivery runs.
+async fn cached_inline_caption(state: &AppState, cached: &CachedTrack, enabled: bool) -> String {
+    let mut meta = cached.meta.clone();
+    enrich_tags(state, &mut meta, enabled).await;
+    compact_caption(&state.bot_username, Some(&meta))
 }
 
 fn inline_keyboard(state: &AppState, lang: Lang) -> InlineKeyboardMarkup {
@@ -237,7 +297,14 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
         result.from.language_code.as_deref(),
         state.config.default_lang,
     );
-    let user = state.db.ensure_user(user_id, preferred).await?;
+    let (user_res, sel_res) = tokio::join!(
+        state.db.ensure_user(user_id, preferred),
+        state.get_selection::<common::domain::TrackRequest>(
+            &result.result_id,
+            crate::state::selection::TRACK,
+        ),
+    );
+    let user = user_res?;
     let lang = user.lang;
 
     if user.banned && !state.config.is_admin(user_id) {
@@ -249,13 +316,7 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
         return Ok(());
     }
 
-    let Some(request) = state
-        .get_selection::<common::domain::TrackRequest>(
-            &result.result_id,
-            crate::state::selection::TRACK,
-        )
-        .await?
-    else {
+    let Some(request) = sel_res? else {
         // Cached results never need a message edit (Telegram streams the file
         // itself), and expired selections simply cannot be resolved anymore.
         if let Some(inline_message_id) = result.inline_message_id.clone() {
@@ -272,22 +333,25 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
     if let Some(cached) = state.manager.get_cached(&request.key, user.quality).await? {
         state.manager.touch_cached(&request.key, user.quality).await;
         metrics::counter!("music_bot_cache_hits_total").increment(1);
+        let enrich = user.tags_enabled || user.genre_analysis;
         let Some(inline_message_id) = result.inline_message_id.clone() else {
+            let _ = cached_inline_caption(&state, &cached, enrich).await;
             return Ok(());
         };
-        let caption = Some(compact_caption(&state, Some(&cached.meta)));
-        let fav_markup =
-            crate::bot::handlers::fav_markup_for(&state.db, user_id, &request.key.to_string())
-                .await;
+        let key_str = request.key.as_str();
+        let (caption, fav_markup) = tokio::join!(
+            cached_inline_caption(&state, &cached, enrich),
+            crate::bot::handlers::fav_markup_for(&state.db, user_id, key_str),
+        );
         let mut edit =
-            bot.edit_message_media_inline(inline_message_id, cached_media(&cached, caption));
+            bot.edit_message_media_inline(inline_message_id, cached_media(&cached, Some(caption)));
         if let Some(markup) = fav_markup {
             edit = edit.reply_markup(markup);
         }
         match edit.await {
             Ok(_) => {
-                // Analytics only uses genres already stored with the cache
-                // entry: an HTTP lookup here would delay the inline answer.
+                // Record genres already stored with the cache entry (the
+                // caption enrichment above doesn't mutate `cached.meta`).
                 if user.genre_analysis && !cached.meta.genres.is_empty() {
                     let track_key = request.key.to_string();
                     let _ = state
@@ -309,12 +373,28 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
     }
 
     metrics::counter!("music_bot_downloads_total").increment(1);
+    let enrich = user.tags_enabled || user.genre_analysis;
+    let genre_task = if enrich
+        && request
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.genres.len() < 8)
+    {
+        let st = state.clone();
+        let seed = request.meta.clone().unwrap_or_default();
+        Some(tokio::spawn(async move { fetch_genres(&st, &seed).await }))
+    } else {
+        None
+    };
     let (prepared, flac_fell_back) =
         match prepare_with_flac_fallback(&state, &request, user.quality, user_id, user.hq_cover)
             .await
         {
             Ok(value) => value,
             Err(error) => {
+                if let Some(task) = genre_task {
+                    task.abort();
+                }
                 metrics::counter!("music_bot_download_errors_total").increment(1);
                 if let Some(inline_message_id) = result.inline_message_id.clone() {
                     let _ = bot
@@ -326,12 +406,13 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
         };
 
     let mut prepared = prepared;
-    enrich_tags(
-        &state,
-        &mut prepared.meta,
-        user.tags_enabled || user.genre_analysis,
-    )
-    .await;
+    match genre_task {
+        Some(task) => match task.await {
+            Ok(tags) => merge_genres(&mut prepared.meta, tags),
+            Err(error) => warn!(%error, "parallel inline genre lookup failed"),
+        },
+        None => enrich_tags(&state, &mut prepared.meta, enrich).await,
+    }
     let size_bytes = tokio::fs::metadata(&prepared.audio_path)
         .await
         .ok()
@@ -354,7 +435,7 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
     .into_iter()
     .flatten();
     let caption = caption_with_flac_fallback(
-        Some(compact_caption(&state, Some(&prepared.meta))),
+        Some(compact_caption(&state.bot_username, Some(&prepared.meta))),
         flac_fell_back,
     );
     let mut minted: Option<(String, String, i64, i64)> = None;
@@ -383,23 +464,14 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
     // with it — spec §9, етап 7).
     let Some((file_id, file_unique_id, chat_id, message_id)) = minted else {
         warn!("could not mint file_id for inline result; falling back to private delivery");
-        fallback_private(
-            &state,
-            &bot,
-            &result,
-            user.quality,
-            lang,
-            user.tags_enabled,
-            user.hq_cover,
-            user.genre_analysis,
-        )
-        .await;
+        fallback_private(&state, &bot, &result, request, user_id, &user).await;
         return Ok(());
     };
 
-    if let Err(error) = state
-        .manager
-        .record(
+    let track_key = request.key.to_string();
+    let inline_msg = result.inline_message_id.clone();
+    let (record_res, genres_res, fav_markup) = tokio::join!(
+        state.manager.record(
             &request,
             &prepared.meta,
             file_id.clone(),
@@ -409,27 +481,36 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
             size_bytes,
             Some(chat_id),
             Some(message_id),
-        )
-        .await
-    {
+        ),
+        async {
+            if user.genre_analysis {
+                Some(
+                    state
+                        .db
+                        .record_genres(user_id, &track_key, &prepared.meta.genres)
+                        .await,
+                )
+            } else {
+                None
+            }
+        },
+        async {
+            if inline_msg.is_some() {
+                crate::bot::handlers::fav_markup_for(&state.db, user_id, &track_key).await
+            } else {
+                None
+            }
+        },
+    );
+    if let Err(error) = record_res {
         warn!(%error, "could not record inline file_id in cache");
     }
-    if user.genre_analysis {
-        let track_key = request.key.to_string();
-        if let Err(error) = state
-            .db
-            .record_genres(user_id, &track_key, &prepared.meta.genres)
-            .await
-        {
-            warn!(%error, "could not record genres for inline upload");
-        }
+    if let Some(Err(error)) = genres_res {
+        warn!(%error, "could not record genres for inline upload");
     }
     metrics::counter!("music_bot_uploads_total").increment(1);
-    if let Some(inline_message_id) = result.inline_message_id.clone() {
+    if let Some(inline_message_id) = inline_msg {
         let media = file_id_media(&prepared, &file_id, caption.clone());
-        let fav_markup =
-            crate::bot::handlers::fav_markup_for(&state.db, user_id, &request.key.to_string())
-                .await;
         let mut edit = bot.edit_message_media_inline(inline_message_id.clone(), media);
         if let Some(markup) = fav_markup {
             edit = edit.reply_markup(markup);
@@ -454,18 +535,7 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
     // deliver it to the user's private chat. The file_id was just recorded
     // above, so the delivery is an instant cache hit.
     let chat = ChatId(user_id);
-    let _ = deliver_track(
-        &state,
-        &bot,
-        chat,
-        request,
-        user.quality,
-        user_id,
-        user.tags_enabled,
-        user.hq_cover,
-        user.genre_analysis,
-    )
-    .await;
+    let _ = deliver_track(&state, &bot, chat, request, user_id, &user).await;
     Ok(())
 }
 
@@ -505,50 +575,26 @@ fn file_id_media(
     InputMedia::Audio(media)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fallback_private(
     state: &AppState,
     bot: &Bot,
     result: &ChosenInlineResult,
-    quality: u32,
-    lang: Lang,
-    tags_enabled: bool,
-    hq_cover: bool,
-    genre_analysis: bool,
+    request: TrackRequest,
+    user_id: i64,
+    user: &common::domain::UserRecord,
 ) {
     // Fix the inline placeholder so the chat doesn't keep a stale
     // "Downloading…" message; the audio arrives in private chat instead.
     if let Some(inline_message_id) = result.inline_message_id.clone()
         && let Err(error) = bot
-            .edit_message_text_inline(inline_message_id, i18n::sent_to_private(lang))
+            .edit_message_text_inline(inline_message_id, i18n::sent_to_private(user.lang))
             .await
     {
         warn!(%error, "could not edit inline placeholder to point at private chat");
     }
-    let Ok(Some(request)) = state
-        .get_selection::<common::domain::TrackRequest>(
-            &result.result_id,
-            crate::state::selection::TRACK,
-        )
-        .await
-    else {
-        return;
-    };
-    let chat = ChatId(result.from.id.0 as i64);
-    let user_id = result.from.id.0 as i64;
+    let chat = ChatId(user_id);
     info!("falling back to private delivery for inline result");
-    let _ = deliver_track(
-        state,
-        bot,
-        chat,
-        request,
-        quality,
-        user_id,
-        tags_enabled,
-        hq_cover,
-        genre_analysis,
-    )
-    .await;
+    let _ = deliver_track(state, bot, chat, request, user_id, user).await;
 }
 
 /// The search side of an inline query: parse, describe or search the user's
@@ -593,16 +639,14 @@ async fn search_requests(
     }
 }
 
-/// Track the user is (most likely) playing on Last.fm. `None` when Last.fm is
-/// not connected/configured, nothing is playing, or the fetch failed (never
-/// breaks the inline answer itself).
-async fn lastfm_now_playing(
+/// Track the user is (most likely) playing on ListenBrainz. `None` when
+/// ListenBrainz is not connected, nothing is playing, or the fetch failed.
+async fn listenbrainz_now_playing(
     state: &AppState,
     user: &common::domain::UserRecord,
 ) -> Option<TrackRequest> {
     let nick = user.lastfm_user.as_deref()?;
-    let client = state.lastfm.as_ref()?;
-    match client.now_playing(nick).await {
+    match state.listenbrainz.now_playing(nick).await {
         Ok(Some(now)) => {
             let artist = now.meta.performer.clone().unwrap_or_default();
             let query = if artist.is_empty() {
@@ -611,7 +655,7 @@ async fn lastfm_now_playing(
                 format!("{artist} {}", now.meta.title)
             };
             Some(TrackRequest {
-                key: TrackKey::new(format!("lastfm:{}", slugify(&artist, &now.meta.title))),
+                key: TrackKey::new(format!("lb:{}", slugify(&artist, &now.meta.title))),
                 provider: Provider::YouTube,
                 source_url: now.url,
                 meta: Some(now.meta),
@@ -620,7 +664,7 @@ async fn lastfm_now_playing(
         }
         Ok(None) => None,
         Err(error) => {
-            warn!(%error, nick, "lastfm now playing fetch failed");
+            warn!(%error, nick, "listenbrainz now playing fetch failed");
             None
         }
     }
@@ -647,4 +691,176 @@ fn format_duration(seconds: u32) -> String {
     let minutes = seconds / 60;
     let seconds = seconds % 60;
     format!("{minutes}:{seconds:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::domain::{Lang, Provider};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn meta_with_genres(genres: &[&str]) -> TrackMeta {
+        TrackMeta {
+            title: "Song".to_owned(),
+            performer: Some("Artist".to_owned()),
+            album: Some("Album".to_owned()),
+            genres: genres.iter().map(|g| (*g).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn hashtag_count(caption: &str) -> usize {
+        caption
+            .split_whitespace()
+            .filter(|word| word.starts_with('#'))
+            .count()
+    }
+
+    #[test]
+    fn compact_caption_emits_eight_hashtags_not_one() {
+        let genres: Vec<&str> = vec![
+            "Rock", "Pop", "Jazz", "Blues", "Soul", "Funk", "Metal", "Punk", "Disco", "Reggae",
+        ];
+        let caption = compact_caption("testbot", Some(&meta_with_genres(&genres)));
+        assert_eq!(
+            hashtag_count(&caption),
+            8,
+            "inline caption must render up to 8 genre hashtags, got: {caption}"
+        );
+    }
+
+    #[test]
+    fn compact_caption_without_meta_has_no_hashtags() {
+        let caption = compact_caption("testbot", None);
+        assert_eq!(hashtag_count(&caption), 0);
+    }
+
+    #[tokio::test]
+    async fn cached_inline_caption_uses_cached_meta_and_enriched_genres() {
+        let state = test_state();
+        let cached = CachedTrack {
+            key: TrackKey::new("youtube:artist-song"),
+            file_id: "file-id".to_owned(),
+            file_unique_id: "file-unique-id".to_owned(),
+            source_url: None,
+            provider: Provider::YouTube,
+            // Cached metadata with a single genre, as search results give.
+            meta: meta_with_genres(&["Rock"]),
+            chat_id: None,
+            message_id: None,
+        };
+        // Pre-seed the genre cache with Last.fm-style community tags so no
+        // network is touched; `enrich_tags` merges these into cached.meta.
+        let cache_key = cached
+            .meta
+            .without_artist_prefix()
+            .search_query()
+            .to_lowercase();
+        let enriched: Vec<String> = [
+            "Thrash Metal",
+            "Groove Metal",
+            "Heavy Metal",
+            "Speed Metal",
+            "Death Metal",
+            "Black Metal",
+            "Power Metal",
+            "Progressive Metal",
+        ]
+        .iter()
+        .map(|g| (*g).to_owned())
+        .collect();
+        state.genre_cache.insert(cache_key, enriched).await;
+
+        // NOTE: a separate request.meta with different genres must be ignored;
+        // the caption is built from `cached.meta`, not the search request.
+        let caption = cached_inline_caption(&state, &cached, true).await;
+
+        assert_eq!(
+            hashtag_count(&caption),
+            8,
+            "cached inline caption must render 8 genre hashtags, got: {caption}"
+        );
+        assert!(caption.contains("#Rock"), "cached.meta genre kept");
+        assert!(caption.contains("#ThrashMetal"), "enriched genre merged in");
+    }
+
+    #[tokio::test]
+    async fn cached_inline_caption_disabled_skips_enrichment() {
+        let state = test_state();
+        let cached = CachedTrack {
+            key: TrackKey::new("youtube:artist-song"),
+            file_id: "file-id".to_owned(),
+            file_unique_id: "file-unique-id".to_owned(),
+            source_url: None,
+            provider: Provider::YouTube,
+            meta: meta_with_genres(&["Rock"]),
+            chat_id: None,
+            message_id: None,
+        };
+        // `enabled = false` => `enrich_tags` no-op; only cached.meta genres show.
+        let caption = cached_inline_caption(&state, &cached, false).await;
+        assert_eq!(hashtag_count(&caption), 1);
+        assert!(caption.contains("#Rock"));
+    }
+
+    fn test_state() -> AppState {
+        let config = Arc::new(test_config());
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool parses URL without connecting");
+        let db = storage::Db::from_pool(pool);
+        let ytdlp = providers::ytdlp::YtDlp::new(&config);
+        let external = providers::external::ExternalResolver::new(Duration::from_secs(1))
+            .expect("external resolver builds");
+        let manager = Arc::new(downloader::DownloadManager::new(
+            config.clone(),
+            db.clone(),
+            ytdlp,
+            external,
+        ));
+        AppState::new(config, db, manager, "testbot".to_owned(), None)
+    }
+
+    fn test_config() -> common::config::Config {
+        common::config::Config {
+            token: "test".to_owned(),
+            telegram_api_url: None,
+            database_url: "postgres://localhost/unused".to_owned(),
+            tmp_dir: std::env::temp_dir(),
+            enabled_providers: HashSet::new(),
+            search_providers: HashSet::new(),
+            max_duration_secs: 0,
+            max_file_mb: 0,
+            max_collection_tracks: 0,
+            max_active_downloads_per_user: 1,
+            rate_limit_per_min: 0,
+            rate_limit_inline_per_min: 0,
+            acoustid_api_key: None,
+            max_concurrent_downloads: 1,
+            admins: HashSet::new(),
+            default_lang: Lang::En,
+            storage_chat_id: None,
+            ytdlp_path: "ytdlprs".to_owned(),
+            ffmpeg_path: "ffmpeg".to_owned(),
+            log_level: "info".to_owned(),
+            log_json: false,
+            metrics_addr: None,
+            download_timeout: Duration::from_secs(1),
+            metadata_timeout: Duration::from_secs(1),
+            bot_api_wait: Duration::from_secs(1),
+            lrclib_base_url: String::new(),
+            lyrics_ovh_base_url: String::new(),
+            webhook_url: None,
+            webhook_addr: "0.0.0.0:0".parse().expect("valid socket addr"),
+            webhook_secret: None,
+            webhook_max_connections: 1,
+            ytdlp_metadata_concurrency: 2,
+            ytdlp_concurrent_fragments: 2,
+            ffmpeg_threads: 1,
+            collage_concurrency: 1,
+            worker_drain_cap: 4,
+            low_memory: true,
+        }
+    }
 }

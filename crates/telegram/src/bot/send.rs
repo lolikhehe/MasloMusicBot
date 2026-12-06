@@ -75,7 +75,7 @@ pub async fn send_cached(
         }
     }
 
-    let title = truncate(&track.meta.stripped_title(), 128);
+    let title = truncate(track.meta.stripped_title(), 128);
     let performer = track.meta.performer.as_deref().map(|p| truncate(p, 128));
     let duration = track.meta.duration_secs;
     with_retry_after(|| {
@@ -107,7 +107,7 @@ pub async fn send_prepared(
     caption: Option<String>,
     markup: Option<InlineKeyboardMarkup>,
 ) -> Result<Message, teloxide::RequestError> {
-    let title = truncate(&prepared.meta.stripped_title(), 128);
+    let title = truncate(prepared.meta.stripped_title(), 128);
     let performer = prepared.meta.performer.as_deref().map(|p| truncate(p, 128));
     let duration = prepared.meta.duration_secs;
     // Telegram caps audio thumbnails at 200 KB; only the small variant is

@@ -9,9 +9,11 @@ use providers::acoustid::AcoustId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::Db;
+use tokio::sync::Semaphore;
 
 type FavLocks = Mutex<HashMap<(i64, String), Arc<tokio::sync::Mutex<()>>>>;
 
@@ -66,7 +68,17 @@ impl SharedLimiter {
 }
 
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<AppStateInner>);
+
+impl Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub struct AppStateInner {
     pub config: Arc<Config>,
     pub db: Db,
     pub manager: Arc<DownloadManager>,
@@ -77,18 +89,15 @@ pub struct AppState {
     pub inline_limiter: SharedLimiter,
     pub bot_username: String,
     pub started_at: Instant,
-    /// Per-user generation counter for inline queries; a new query cancels the
-    /// answer of a stale one (Telegram sends `inline_query` on every keystroke).
-    /// Bounded and self-expiring so the map can't grow without limit.
-    pub inline_generations: Cache<i64, u64>,
     /// Watch channel per user, fired on every inline generation bump.
     /// Lets in-flight searches abort instantly when the user keeps typing
-    /// instead of running a yt-dlp subprocess to the end and discarding its
+    /// instead of running a ytdlprs subprocess to the end and discarding its
     /// output.
     pub inline_generation_tx: Cache<i64, tokio::sync::watch::Sender<u64>>,
-    /// Last.fm client (public "now playing" feed + genre tags); `None` when the
-    /// operator did not set LASTFM_API_KEY.
-    pub lastfm: Option<providers::lastfm::LastFmClient>,
+    /// Public ListenBrainz client (zero API key), used for `/lb` and `/profile` / `/collage`.
+    pub listenbrainz: providers::listenbrainz::ListenBrainzClient,
+    /// Free metadata enrichment (MusicBrainz + TheAudioDB + Wikipedia) for genres and `/alb` info.
+    pub metadata: providers::metadata::MetadataClient,
     /// RSS/Atom podcast feed client; `None` when the pooled HTTP client cannot
     /// be built, in which case podcast commands report an invalid feed.
     pub feed: Option<providers::feed::FeedClient>,
@@ -120,6 +129,10 @@ pub struct AppState {
     pub selection_ttl: Duration,
     /// Identifies this replica in the shared job ledger.
     pub worker_id: String,
+    /// Bounds concurrent `/recognize` downloads + `fpcalc` runs.
+    pub recognize_sem: Arc<Semaphore>,
+    /// Bounds concurrent collage renders + cover fan-outs.
+    pub collage_sem: Arc<Semaphore>,
     /// Process-local dedup/serialization guards for ZIP packing and favorites.
     pub(crate) inflight: Arc<Inflight>,
 }
@@ -146,16 +159,9 @@ impl AppState {
         bot_username: String,
         acoustid: Option<AcoustId>,
     ) -> Self {
-        let lastfm =
-            config.lastfm_api_key.clone().and_then(
-                |key| match providers::lastfm::LastFmClient::new(key) {
-                    Ok(client) => Some(client),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not build Last.fm client; stats disabled");
-                        None
-                    }
-                },
-            );
+        let listenbrainz =
+            providers::listenbrainz::ListenBrainzClient::new().expect("listenbrainz HTTP client");
+        let metadata = providers::metadata::MetadataClient::new().expect("metadata HTTP client");
         let feed = match providers::feed::FeedClient::new() {
             Ok(client) => Some(client),
             Err(error) => {
@@ -163,12 +169,13 @@ impl AppState {
                 None
             }
         };
+        let low_mem = config.low_memory;
         let genre_cache = Cache::builder()
-            .max_capacity(5_000)
+            .max_capacity(if low_mem { 1_500 } else { 5_000 })
             .time_to_live(Duration::from_secs(24 * 60 * 60))
             .build();
         let artwork_cache = Cache::builder()
-            .max_capacity(5_000)
+            .max_capacity(if low_mem { 1_000 } else { 5_000 })
             .time_to_live(Duration::from_secs(24 * 60 * 60))
             .build();
         // 6 s is enough for every public catalog and cover host used here; the
@@ -180,11 +187,11 @@ impl AppState {
             config.lyrics_ovh_base_url.clone(),
         );
         let lyrics_cache = Cache::builder()
-            .max_capacity(2_000)
+            .max_capacity(if low_mem { 500 } else { 2_000 })
             .time_to_live(Duration::from_secs(24 * 60 * 60))
             .build();
         let last_tracks = Cache::builder()
-            .max_capacity(10_000)
+            .max_capacity(if low_mem { 1_500 } else { 10_000 })
             .time_to_live(Duration::from_secs(30 * 60))
             .build();
         let limiter = SharedLimiter {
@@ -195,15 +202,12 @@ impl AppState {
             db: db.clone(),
             limit: i64::from(config.rate_limit_inline_per_min),
         };
-        let inline_generations = Cache::builder()
-            .max_capacity(10_000)
-            .time_to_idle(Duration::from_secs(600))
-            .build();
         let inline_generation_tx = Cache::builder()
-            .max_capacity(10_000)
+            .max_capacity(if low_mem { 1_500 } else { 10_000 })
             .time_to_idle(Duration::from_secs(600))
             .build();
-        Self {
+        let collage_concurrency = config.collage_concurrency;
+        Self(Arc::new(AppStateInner {
             config,
             db,
             manager,
@@ -211,9 +215,9 @@ impl AppState {
             inline_limiter,
             bot_username,
             started_at: Instant::now(),
-            inline_generations,
             inline_generation_tx,
-            lastfm,
+            listenbrainz,
+            metadata,
             feed,
             genre_cache,
             artwork_cache,
@@ -224,8 +228,10 @@ impl AppState {
             last_tracks,
             selection_ttl: Duration::from_secs(30 * 60),
             worker_id: uuid::Uuid::new_v4().simple().to_string(),
+            recognize_sem: Arc::new(Semaphore::new(3)),
+            collage_sem: Arc::new(Semaphore::new(collage_concurrency)),
             inflight: Arc::new(Inflight::default()),
-        }
+        }))
     }
 
     /// Persist a callback payload so any replica can resolve the button press.
@@ -256,9 +262,9 @@ impl AppState {
         }
         let mut rows = Vec::with_capacity(items.len());
         for (id, payload) in items {
-            let value = serde_json::to_value(payload)
+            let json = serde_json::to_string(payload)
                 .map_err(|error| common::error::AppError::Other(error.into()))?;
-            rows.push((id.clone(), kind.to_owned(), user_id, value.to_string()));
+            rows.push((id.clone(), kind.to_owned(), user_id, json));
         }
         self.db.put_selections(&rows).await
     }
@@ -269,6 +275,19 @@ impl AppState {
         kind: &str,
     ) -> AppResult<Option<T>> {
         self.db.get_selection(id, kind).await
+    }
+
+    pub async fn consume_selection<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        kind: &str,
+    ) -> AppResult<Option<T>> {
+        let Some(raw) = self.db.consume_selection(id, kind).await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|error| common::error::AppError::Other(error.into()))
     }
 
     pub async fn delete_selection(&self, id: &str) -> AppResult<()> {
@@ -307,7 +326,7 @@ impl AppState {
         key: &TrackKey,
         provider: Provider,
     ) {
-        let title = meta.stripped_title().into_owned();
+        let title = meta.stripped_title().to_owned();
         if title.is_empty() {
             return;
         }
@@ -335,73 +354,46 @@ impl AppState {
         id
     }
 
-    /// Bump the per-user inline generation counter; returns the new value.
-    /// Atomic per key (concurrent bumps are serialized) and bounded in size.
-    /// Wakes any in-flight search for this user so it can abort early.
-    pub async fn bump_inline_generation(&self, user_id: i64) -> u64 {
-        let entry = self
-            .inline_generations
-            .entry(user_id)
-            .and_upsert_with(|old| async move { old.map(|entry| *entry.value()).unwrap_or(0) + 1 })
-            .await;
-        let generation = *entry.value();
-        let tx = self
-            .inline_generation_tx
-            .get_with(user_id, async { tokio::sync::watch::channel(generation).0 })
-            .await;
-        let _ = tx.send_replace(generation);
-        generation
-    }
-
-    /// Subscribe to inline_generation bumps for a user (created if missing).
-    pub async fn subscribe_inline_generation(
+    /// Bump the per-user inline generation counter; returns `(generation, rx)`.
+    /// Atomic per key via `watch::Sender::send_modify`. Wakes any in-flight
+    /// search for this user so it can abort early.
+    pub async fn bump_inline_generation(
         &self,
         user_id: i64,
-    ) -> tokio::sync::watch::Receiver<u64> {
-        let current = self.inline_generation(user_id).await;
-        self.inline_generation_tx
-            .get_with(
-                user_id,
-                async move { tokio::sync::watch::channel(current).0 },
-            )
-            .await
-            .subscribe()
+    ) -> (u64, tokio::sync::watch::Receiver<u64>) {
+        let tx = self
+            .inline_generation_tx
+            .get_with(user_id, async { tokio::sync::watch::channel(0u64).0 })
+            .await;
+        let mut generation = 0u64;
+        tx.send_modify(|current| {
+            *current += 1;
+            generation = *current;
+        });
+        let rx = tx.subscribe();
+        (generation, rx)
     }
 
-    /// Current generation for the user (0 if unknown).
-    pub async fn inline_generation(&self, user_id: i64) -> u64 {
-        self.inline_generations.get(&user_id).await.unwrap_or(0)
-    }
-
-    /// Queue a successfully sent audio/document for auto-delete. The user's
-    /// setting is read inside the detached task so a send never waits on (or
-    /// fails because of) this bookkeeping.
+    /// Queue a successfully sent audio/document for auto-delete when the user
+    /// has enabled it. Skipping the spawn when `auto_delete_hours` is `None`
+    /// avoids a Postgres read on every sent track.
     pub fn maybe_track_deletion(
         &self,
         user_id: i64,
         chat_id: teloxide::types::ChatId,
         message_id: teloxide::types::MessageId,
+        auto_delete_hours: Option<i32>,
     ) {
+        let Some(hours) = auto_delete_hours else {
+            return;
+        };
         let db = self.db.clone();
         tokio::spawn(async move {
-            match db.auto_delete_hours(user_id).await {
-                Ok(Some(hours)) => {
-                    if let Err(error) = db
-                        .track_sent_message(
-                            chat_id.0,
-                            message_id.0,
-                            user_id,
-                            i64::from(hours) * 3600,
-                        )
-                        .await
-                    {
-                        tracing::warn!(%error, "could not queue sent message for auto-delete");
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "could not read auto-delete setting");
-                }
+            if let Err(error) = db
+                .track_sent_message(chat_id.0, message_id.0, user_id, i64::from(hours) * 3600)
+                .await
+            {
+                tracing::warn!(%error, "could not queue sent message for auto-delete");
             }
         });
     }

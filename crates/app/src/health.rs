@@ -15,6 +15,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Refuse absurd Content-Length values instead of allocating without bound.
 const MAX_BODY: usize = 1024 * 1024;
+/// Refuse huge HTTP request headers before scanning.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 pub async fn serve(
     addr: SocketAddr,
@@ -24,6 +26,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "health/metrics listener up (/healthz, /metrics)");
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(32));
 
     // The task runs for the lifetime of the process; the dispatcher owns shutdown.
     tokio::spawn(async move {
@@ -31,10 +34,14 @@ pub async fn serve(
             let Ok((mut socket, _)) = listener.accept().await else {
                 continue;
             };
+            let Ok(permit) = conn_sem.clone().acquire_owned().await else {
+                return;
+            };
             let db = db.clone();
             let handle = handle.clone();
             let ready = ready.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(error) = respond(&mut socket, db, handle, ready).await {
                     tracing::debug!(%error, "health listener connection failed");
                 }
@@ -106,14 +113,17 @@ async fn respond(
         _ => ("404 Not Found", "text/plain", Cow::Borrowed("not found")),
     };
 
-    // Header and body are written separately so the body is not copied into
-    // another allocation just to be sent.
+    let _ = socket.set_nodelay(true);
     let header = format!(
         "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
-    socket.write_all(header.as_bytes()).await?;
-    socket.write_all(body.as_bytes()).await
+    tokio::time::timeout(READ_TIMEOUT, async {
+        socket.write_all(header.as_bytes()).await?;
+        socket.write_all(body.as_bytes()).await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "response write timed out"))?
 }
 
 /// Read headers, then exactly Content-Length body bytes. A fixed 4096-byte
@@ -126,9 +136,17 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> std::io::Result<Vec
         if read == 0 {
             return Ok(buf);
         }
+        let prev_len = buf.len();
         buf.extend_from_slice(&chunk[..read]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+        let scan_from = prev_len.saturating_sub(3);
+        if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scan_from + pos + 4;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request headers too large",
+            ));
         }
     };
 

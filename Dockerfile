@@ -17,60 +17,92 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --locked --recipe-path recipe.json
+RUN cargo chef cook --release --locked --package app --bin music-bot --bin music-bot-worker --recipe-path recipe.json
 COPY . .
 RUN cargo build --release --locked --package app --bin music-bot --bin music-bot-worker
+
+# ---------- ytdlprs (Rust yt-dlp replacement) ----------
+FROM lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm AS ytdlprs-builder
+ARG YTDLPRS_REV=65a75931a9cbde61ea5c387f4a1ba2d028889e1c
+WORKDIR /ytdlprs
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fSL "https://github.com/lolikhehe/yt-dlprs-maslo/archive/${YTDLPRS_REV}.tar.gz" \
+      | tar -xz --strip-components=1 \
+ && cargo build --release --locked --bin ytdlprs
+
+# ---------- Minimal audio-only ffmpeg + static fpcalc ----------
+FROM debian:bookworm-slim AS ffmpeg-builder
+ARG FFMPEG_VERSION=7.1.1
+ARG CHROMAPRINT_VERSION=1.5.1
+WORKDIR /build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential pkg-config nasm yasm curl ca-certificates xz-utils \
+      zlib1g-dev libmp3lame-dev libopus-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+      | tar -xJ --strip-components=1 \
+ && ./configure \
+      --prefix=/opt/ffmpeg \
+      --enable-small \
+      --disable-everything \
+      --disable-doc \
+      --disable-debug \
+      --disable-ffplay \
+      --disable-ffprobe \
+      --disable-network \
+      --disable-autodetect \
+      --enable-zlib \
+      --enable-libmp3lame \
+      --enable-libopus \
+      --enable-protocol=file,pipe \
+      --enable-demuxer=mov,mp3,flac,ogg,matroska,wav,aac,mpegts,image2,mjpeg,png_pipe,webp_pipe \
+      --enable-muxer=ipod,mp4,mp3,flac,ogg,opus,matroska,webm,wav,image2,mjpeg \
+      --enable-decoder=aac,mp3,mp3float,flac,opus,libopus,vorbis,alac,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,mjpeg,png,webp \
+      --enable-encoder=aac,flac,libmp3lame,libopus,pcm_s16le,mjpeg \
+      --enable-parser=aac,mpegaudio,flac,opus,vorbis,mjpeg,png,webp \
+      --enable-bsf=aac_adtstoasc \
+      --enable-filter=aresample,aformat,volume,alimiter,anull,anullsink,scale,loudnorm \
+ && make -j"$(nproc)" \
+ && make install \
+ && strip /opt/ffmpeg/bin/ffmpeg \
+ && curl -fSL "https://github.com/acoustid/chromaprint/releases/download/v${CHROMAPRINT_VERSION}/chromaprint-fpcalc-${CHROMAPRINT_VERSION}-linux-x86_64.tar.gz" \
+      | tar -xz -C /tmp \
+ && cp "/tmp/chromaprint-fpcalc-${CHROMAPRINT_VERSION}-linux-x86_64/fpcalc" /opt/ffmpeg/bin/fpcalc \
+ && chmod 755 /opt/ffmpeg/bin/fpcalc
 
 # ---------- Runtime ----------
 FROM debian:bookworm-slim
 
-ARG YTDLP_VERSION=2026.10.26
-ARG YTDLP_SHA256=767ba9dce7052aa196f8b12652f433d76de128ba168966fa84b6394d5e6c6795
-ARG DENO_VERSION=2.9.8
-ARG DENO_SHA256=e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609
-
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libchromaprint-tools curl ffmpeg tini unzip \
+ && apt-get install -y --no-install-recommends ca-certificates curl tini libmp3lame0 libopus0 zlib1g \
  && rm -rf /var/lib/apt/lists/* \
- && curl -fSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux" \
-      -o /usr/local/bin/yt-dlp \
- && echo "${YTDLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum -c - \
- && chmod 755 /usr/local/bin/yt-dlp \
- && curl -fSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-x86_64-unknown-linux-gnu.zip" \
-      -o /tmp/deno.zip \
- && echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - \
- && unzip /tmp/deno.zip -d /usr/local/bin \
- && chmod 755 /usr/local/bin/deno \
- && rm /tmp/deno.zip \
  && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin bot
 
 WORKDIR /app
+COPY --from=ffmpeg-builder /opt/ffmpeg/bin/ffmpeg /usr/bin/ffmpeg
+COPY --from=ffmpeg-builder /opt/ffmpeg/bin/fpcalc /usr/local/bin/fpcalc
+COPY --from=ytdlprs-builder /ytdlprs/target/release/ytdlprs /usr/local/bin/ytdlprs
 COPY --from=builder /app/target/release/music-bot /usr/local/bin/music-bot
 COPY --from=builder /app/target/release/music-bot-worker /usr/local/bin/music-bot-worker
-COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint
-RUN chmod 755 /usr/local/bin/docker-entrypoint \
- && mkdir -p /data && chown -R bot:bot /data
+RUN mkdir -p /data && chown -R bot:bot /data
 
 # Image default is intentionally NOT a working credential: compose/.env must
 # supply DATABASE_URL with the real password.
 ENV DATABASE_URL=postgresql://musicbot:CHANGE_ME@postgres:5432/musicbot \
     TMP_DIR=/data/tmp \
     TMPDIR=/data/tmp \
-    # yt-dlp keeps a small cache; container root fs is read-only, keep it on the volume
-    XDG_CACHE_HOME=/data/tmp/cache \
-    YTDLP_PATH=/usr/local/bin/yt-dlp \
+    YTDLP_PATH=/usr/local/bin/ytdlprs \
     FFMPEG_PATH=/usr/bin/ffmpeg \
-    # refresh yt-dlp from the latest release on every container start;
-    # falls back to the pinned binary when the network is unavailable
-    YTDLP_AUTO_UPDATE=true \
-    # deno's cache must live on the writable volume: the container root fs is read-only
-    DENO_DIR=/data/tmp/deno \
     METRICS_ADDR=0.0.0.0:9090 \
     WEBHOOK_ADDR=0.0.0.0:8080 \
+    MALLOC_ARENA_MAX=2 \
     LOG_LEVEL=info
 
 VOLUME ["/data"]
 EXPOSE 9090 8080
 
 USER bot
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint", "music-bot"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/music-bot"]

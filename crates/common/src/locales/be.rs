@@ -12,9 +12,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "🎵 <b>Music Bot</b>\n\nАдашліце спасылку на трэк, альбом або проста <code>Выканаўца — Назва</code>. Я знайду трэк і адашлю яго як аўдыё з тэгамі і вокладкай.\n\nТаксама можна карыстацца мной у інлайн-рэжыме: напішыце <code>@this_bot song</code> у любым чаце.",
             )
         }
-        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with Last.fm connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source and tags\n/alb — find an album by name and download it\n/lastfm — connect Last.fm (empty inline query suggests the track you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile or /lastfmstats [period] — scrobble statistics (enable Last.fm stats in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of your most played items\n/genres [5..20] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
+        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
             Some(
-                "<b>Як карыстацца</b>\n\n• Прыватны чат: адашліце спасылку або <code>Выканаўца — Назва</code>.\n• Інлайн: <code>@this_bot query</code> у любым чаце. Пусты запыт з падключаным Last.fm прапануе тое, што грае зараз.\n• Альбомы і плейлісты спампоўваюцца па аднаму трэку з паведамленнем аб прагрэсе. Выкарыстоўвайце <code>/alb &lt;назва&gt;</code>, каб знайсці альбом па назве.\n• Паўторныя запыты аддаюцца з кэшу.\n\n<b>Команды</b>\n/start — пра бота\n/help — гэта даведка\n/settings — мова, якасць (kbps або FLAC lossless), крыніца і тэгі\n/alb — знайсці альбом па назве і спампаваць яго\n/lastfm — падключыць Last.fm (пусты інлайн-запыт прапануе трэк, які грае зараз)\n/import [спіс] — імпарт плейліста; без аргументу выкарыстоўваецца наступнае паведамленне (файл або радкі «Выканаўца – Назва»)\n/profile або /lastfmstats [перыяд] — статыстыка скроблаў (уключыце статыстыку Last.fm у /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [перыяд] — PNG-графік вашых найбольш праслуханых трэкаў\n/genres [5..20] — графік жанраў з вашых спамповак (уключыце аналізатар у /settings)\n/lyrics [Выканаўца — Назва] — тэкст песні з публічных крыніц (без аргументу: апошні трэк; або адказ на аўдыё)\n/changelog — паказаць спіс змен\n/me — вашая статыстыка і любімыя жанры\n/queue — апошнія задачы спампоўкі\n/cancel &lt;id&gt; — скасаваць актыўную спампоўку\n/stop — скасаваць усе вашы актыўныя дзеянні адразу\n/convert auto|m4a|mp3|flac|opus — фармат вываду; адказ на трэк канвертуе менавіта яго\n/normalize on|off — выраўноўванне гучнасці ffmpeg\n/playlist &lt;назва&gt; — пошук публічных плейлістоў\n/fav — вашы захаваныя ⭐ трэкі (націсніце ☆ пад трэкам, каб захаваць)\n/similar — адказ на мой трэк: да 10 падобных трэкаў\n/artist &lt;ім'я&gt; — топ трэкаў выканаўцы\n/cover — адказ на мой трэк: вокладка альбома ў поўным памеры\n/albums — твае захаваныя альбомы\n/recognize — адказ на аюдьёфайл: распазнаць па гучанні\n/groupmode on|off — адмін: дазволіць бота ў гэтай групе\n/history [перыяд] — вашая апошняя гісторыя праслухоўванняў\n/dynamics [перыяд] — графік дынамікі жанраў у часе\n/digest daily|weekly|off — персанальны дайджэст у прыватны чат\n/digest quiet HH-HH|off — ціхія гадзіны па UTC\n/digest status — бягучы расклад дайджэсту",
+                "<b>Як карыстацца</b>\n\n• Прыватны чат: адашліце спасылку або <code>Выканаўца — Назва</code>.\n• Інлайн: <code>@this_bot query</code> у любым чаце. Пусты запыт з падключаным ListenBrainz прапануе тое, што грае зараз.\n• Альбомы і плейлісты спампоўваюцца па аднаму трэку з паведамленнем аб прагрэсе. Выкарыстоўвайце <code>/alb &lt;назва&gt;</code>, каб знайсці альбом па назве.\n• Паўторныя запыты аддаюцца з кэшу.\n\n<b>Команды</b>\n/start — пра бота\n/help — гэта даведка\n/settings — мова, якасць (kbps або FLAC lossless), крыніца, тэгі, статыстыка і аўтавыдаленне\n/alb &lt;назва&gt; — знайсці альбом, паглядзець інфо пра гурт/альбом і спампаваць\n/lb [нік|off] — падключыць ListenBrainz (пусты інлайн-запыт прапануе трэк, які грае зараз)\n/import [спіс] — імпарт плейліста; без аргументу выкарыстоўваецца наступнае паведамленне (файл або радкі «Выканаўца – Назва»)\n/profile [перыяд] — статыстыка і топ-трэкі (ListenBrainz або лакальная гісторыя; уключыце ў /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [перыяд] — PNG-колаж топу (ListenBrainz або лакальная гісторыя)\n/genres [5..20] [перыяд] — графік жанраў з вашых спамповак (уключыце аналізатар у /settings)\n/lyrics [Выканаўца — Назва] — тэкст песні з публічных крыніц (без аргументу: апошні трэк; або адказ на аўдыё)\n/changelog — паказаць спіс змен\n/me — вашая статыстыка і любімыя жанры\n/queue — апошнія задачы спампоўкі\n/cancel &lt;id&gt; — скасаваць актыўную спампоўку\n/stop — скасаваць усе вашы актыўныя дзеянні адразу\n/convert auto|m4a|mp3|flac|opus — фармат вываду; адказ на трэк канвертуе менавіта яго\n/normalize on|off — выраўноўванне гучнасці ffmpeg\n/playlist &lt;назва&gt; — пошук публічных плейлістоў\n/fav — вашы захаваныя ⭐ трэкі (націсніце ☆ пад трэкам, каб захаваць)\n/similar — адказ на мой трэк: да 10 падобных трэкаў\n/artist &lt;ім'я&gt; — топ трэкаў выканаўцы\n/cover — адказ на мой трэк: вокладка альбома ў поўным памеры\n/albums — твае захаваныя альбомы\n/recognize — адказ на аюдьёфайл: распазнаць па гучанні\n/groupmode on|off — адмін: дазволіць бота ў гэтай групе\n/history [перыяд] — вашая апошняя гісторыя праслухоўванняў\n/dynamics [перыяд] — графік дынамікі жанраў у часе\n/digest daily|weekly|off — персанальны дайджэст у прыватны чат\n/digest quiet HH-HH|off — ціхія гадзіны па UTC\n/digest status — бягучы расклад дайджэсту",
             )
         }
         "{base}\n\n<b>Admin</b>\n/stats — counters\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;key or url&gt;\n/broadcast &lt;text&gt; — one-off notice to all known users" => {
@@ -129,10 +129,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Language" => Some("Мова"),
         "Search source (inline)" => Some("Крыніца пошуку (inline)"),
         "Tags (album + genres)" => Some("Тэгі (альбом + жанры)"),
-        "Last.fm" => Some("Last.fm"),
-        "not connected (setup: /lastfm)" => Some("не падключана (налады: /lastfm)"),
+        "ListenBrainz" => Some("ListenBrainz"),
+        "not connected (setup: /lb)" => Some("не падключана (налады: /lb)"),
         "HQ cover (1000px)" => Some("Вокладка HQ (1000px)"),
-        "Last.fm stats" => Some("Статыстыка Last.fm"),
+        "Stats + collages" => Some("Статыстыка + колажы"),
         "Genre analyzer" => Some("Аналізатар жанраў"),
         "🏷 Tags: album + genre" => Some("🏷 Тэгі: альбом і жанр"),
         "🎛 Genre analyzer" => Some("🎛 Аналізатар жанраў"),
@@ -149,29 +149,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Usage: /genres [5..20] — number of bars." => {
             Some("Выкарыстанне: /genres [5..20] — колькасць слупкоў.")
         }
-        "📊 Last.fm stats + collages" => Some("📊 Статыстыка Last.fm + колажы"),
-        "🎵 Last.fm is not configured on this bot yet." => {
-            Some("🎵 Last.fm на гэтым боте яшчэ не наладжаны.")
+        "📊 Stats + collages" => Some("📊 Статыстыка + колажы"),
+        "🎵 ListenBrainz is temporarily unavailable." => {
+            Some("🎵 ListenBrainz часова недаступны.")
         }
-        "🎵 Last.fm connected as <b>{nick}</b>. In inline mode with an empty query the bot will now suggest what you're playing.\nDisconnect: /lastfm off" => {
+        "🎵 ListenBrainz connected as <b>{nick}</b>. In inline mode with an empty query the bot will now suggest what you're playing.\nDisconnect: /lb off" => {
             Some(
-                "🎵 Last.fm падключаны як <b>{nick}</b>. Цяпер у інлайн-рэжыме пусты запыт будзе прапаноўваць тое, што вы слухаеце.\nАдключыць: /lastfm off",
+                "🎵 ListenBrainz падключаны як <b>{nick}</b>. Цяпер у інлайн-рэжыме пусты запыт будзе прапаноўваць тое, што вы слухаеце.\nАдключыць: /lb off",
             )
         }
-        "🎵 Last.fm: not connected.\nConnect: /lastfm &lt;your nickname&gt; — inline empty query will suggest what's playing now." => {
+        "🎵 ListenBrainz: not connected.\nConnect: /lb &lt;your nickname&gt; — inline empty query will suggest what's playing now." => {
             Some(
-                "🎵 Last.fm: не падключаны.\nПадключыць: /lastfm &lt;ваш нікнэйм&gt; — пусты інлайн-запыт будзе прапаноўваць тое, што грае зараз.",
+                "🎵 ListenBrainz: не падключаны.\nПадключыць: /lb &lt;ваш нікнэйм&gt; — пусты інлайн-запыт будзе прапаноўваць тое, што грае зараз.",
             )
         }
-        "🔌 Last.fm disconnected." => Some("🔌 Last.fm адключаны."),
-        "⚠️ Last.fm says there is no such user. Check the nickname spelling at last.fm." => {
+        "🔌 ListenBrainz disconnected." => Some("🔌 ListenBrainz адключаны."),
+        "⚠️ ListenBrainz says there is no such user. Check the nickname spelling at listenbrainz.org." => {
             Some(
-                "⚠️ Last.fm паведамляе, што такога карыстальніка няма. Праверце напісанне нікнэйму на last.fm.",
+                "⚠️ ListenBrainz паведамляе, што такога карыстальніка няма. Праверце напісанне нікнэйму на listenbrainz.org.",
             )
         }
-        "✅ Connected as <b>{nick}</b>, but no recent tracks yet. Make sure your player scrobbles to Last.fm and your profile is public." => {
+        "✅ Connected as <b>{nick}</b>, but no recent listens yet. Make sure your player submits to listenbrainz.org." => {
             Some(
-                "✅ Падключаны як <b>{nick}</b>, але апошніх трэкаў яшчэ няма. Пераканайцеся, што ваш плеер скробліць на Last.fm і профіль з'яўляецца публічным.",
+                "✅ Падключаны як <b>{nick}</b>, але апошніх праслухоўванняў яшчэ няма. Пераканайцеся, што ваш плеер адпраўляе даныя ў listenbrainz.org.",
             )
         }
         "✅ Connected as <b>{nick}</b>. Now playing: <b>{track}</b>. In inline mode, an empty query will propose it." => {
@@ -179,8 +179,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "✅ Падключаны як <b>{nick}</b>. Зараз грае: <b>{track}</b>. У інлайн-рэжыме пусты запыт прапануе яго.",
             )
         }
-        "⚠️ Invalid Last.fm username (2–15 latin letters, digits, _ or -)." => {
-            Some("⚠️ Няправільны нікнэйм Last.fm (2–15 лацінскіх літар, лічбаў, _ або -).")
+        "⚠️ Invalid ListenBrainz username (1–64 latin letters, digits, _, - or .)." => {
+            Some("⚠️ Няправільны нікнэйм ListenBrainz (1–64 лацінскіх літар, лічбаў, _, - або .).")
         }
         "▶ Now playing: {track}" => Some("▶ Зараз грае: {track}"),
         "FLAC (lossless)" => Some("FLAC (без страт)"),
@@ -328,28 +328,28 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             Some("Занадта шмат трэкаў; імпартуйце не больш {max} за раз.")
         }
         "Could not read that playlist file." => Some("Не ўдалося прачытаць файл плейліста."),
-        "📊 Enable Last.fm stats in /settings first." => {
-            Some("📊 Спачатку ўключыце статыстыку Last.fm у /settings.")
+        "📊 Enable stats + collages in /settings first." => {
+            Some("📊 Спачатку ўключыце статыстыку + колажы ў /settings.")
         }
-        "Connect your public Last.fm nickname with /lastfm <nick> first." => {
-            Some("Падключыце публічны нікнэйм Last.fm праз /lastfm <nick>.")
-        }
+        "No listening data yet. Play tracks here or connect ListenBrainz via /lb <nick>." => Some(
+            "Пакуль няма даных праслухоўванняў. Загрузіце некалькі трэкаў тут або падключыце ListenBrainz праз /lb <nick>.",
+        ),
         "Usage: /profile [7d|1m|3m|6m|1y|all]" => {
             Some("Выкарыстанне: /profile [7d|1m|3m|6m|1y|all]")
         }
         "Usage: /collage <tracks|albums|artists> [3x3..10x10] [7d|1m|3m|6m|1y|all]" => {
             Some("Выкарыстанне: /collage <tracks|albums|artists> [3x3..10x10] [7d|1m|3m|6m|1y|all]")
         }
-        "📊 <b>Last.fm: {name}</b>\nScrobbles (all time): <b>{playcount}</b>\nLibrary (all time): {tracks} tracks · {albums} albums · {artists} artists" => {
+        "📊 <b>{name}</b>\nListens (all time): <b>{playcount}</b>\nLibrary (all time): {tracks} tracks · {albums} albums · {artists} artists" => {
             Some(
-                "📊 <b>Last.fm: {name}</b>\nСкроблаў (весь час): <b>{playcount}</b>\nБібліятэка (весь час): {tracks} трэкаў · {albums} альбомаў · {artists} выканаўцаў",
+                "📊 <b>{name}</b>\nПраслухоўванняў (весь час): <b>{playcount}</b>\nБібліятэка (весь час): {tracks} трэкаў · {albums} альбомаў · {artists} выканаўцаў",
             )
         }
         "\nCountry: {country}" => Some("\nКраіна: {country}"),
         "\n\n<b>Top tracks ({period}):</b>" => Some("\n\n<b>Топ трэкаў ({period}):</b>"),
         "🎨 Generating collage…" => Some("🎨 Ствараю колаж…"),
-        "Could not build the collage (Last.fm returned no data)." => {
-            Some("Не ўдалося стварыць колаж (Last.fm вярнуў пустыя даныя).")
+        "Could not build the collage (no listening data found for this period)." => {
+            Some("Не ўдалося стварыць колаж (няма даных праслухоўванняў за гэты перыяд).")
         }
         "⏳ Downloading: {track}" => Some("⏳ Спампоўка: {track}"),
         "<b>Listening history</b> · {period}\n\n" => {

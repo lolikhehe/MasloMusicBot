@@ -5,11 +5,11 @@
 //! counts). No audio, cover or lyrics bytes are ever reconstructed here.
 
 use crate::state::AppState;
-use common::domain::Lang;
+use common::domain::{Lang, UserRecord};
 use common::error::HandlerResult;
 use common::i18n;
 use common::time;
-use providers::lastfm::StatsPeriod;
+use providers::listenbrainz::StatsPeriod;
 use std::collections::HashMap;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile, ParseMode};
@@ -49,7 +49,10 @@ pub async fn handle_history(
         return Ok(());
     };
     let since = since_for(period);
-    let rows = state.db.list_listens(user_id, since, 15).await?;
+    let (rows, total) = tokio::try_join!(
+        state.db.list_listens(user_id, since, 15),
+        state.db.count_listens(user_id, since),
+    )?;
     let mut text = i18n::history_title(lang, period.label(lang));
     if rows.is_empty() {
         text.push_str(i18n::history_empty(lang));
@@ -61,7 +64,6 @@ pub async fn handle_history(
                 &time::utc_stamp(row.created_at),
             ));
         }
-        let total = state.db.count_listens(user_id, since).await?;
         if total > rows.len() as i64 {
             text.push_str(&i18n::history_more(lang, total - rows.len() as i64));
         }
@@ -236,13 +238,13 @@ pub async fn handle_dynamics_callback(
     state: &AppState,
     bot: &Bot,
     query: &CallbackQuery,
+    user: &UserRecord,
     period: StatsPeriod,
 ) -> HandlerResult {
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
     let user_id = query.from.id.0 as i64;
-    let user = state.db.ensure_user(user_id, Lang::En).await?;
     send_dynamics(state, bot, message.chat.id, user_id, user.lang, period).await
 }
 

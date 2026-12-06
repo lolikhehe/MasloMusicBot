@@ -124,7 +124,18 @@ pub async fn handle_lyrics(
         return Ok(());
     };
 
-    let found = state.lyrics.fetch(artist.as_deref(), &title).await;
+    let cache_key = format!(
+        "{}\0{}",
+        artist.as_deref().unwrap_or("").trim().to_lowercase(),
+        title.trim().to_lowercase()
+    );
+    let found = if let Some(cached) = state.lyrics_cache.get(&cache_key).await {
+        cached
+    } else {
+        let fetched = state.lyrics.fetch(artist.as_deref(), &title).await;
+        state.lyrics_cache.insert(cache_key, fetched.clone()).await;
+        fetched
+    };
     let Some(found) = found else {
         send::send_html(bot, msg.chat.id, i18n::lyrics_not_found(lang)).await?;
         return Ok(());

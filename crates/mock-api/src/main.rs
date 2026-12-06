@@ -23,7 +23,7 @@ async fn main() -> std::io::Result<()> {
     let message_id = Arc::new(AtomicU64::new(100));
     let update_id = Arc::new(AtomicU64::new(1_000));
 
-    let server = mock_api::MockServer::start_on(addr, move |request, shared| {
+    let server = mock_api::MockServer::start_with_history(addr, false, move |request, shared| {
         let path = request.path.split('?').next().unwrap_or("");
         let started = Instant::now();
         match path {

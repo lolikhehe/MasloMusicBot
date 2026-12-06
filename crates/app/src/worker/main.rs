@@ -26,10 +26,6 @@ use teloxide::prelude::Requester;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
-/// Max jobs claimed per drain pass; a burst of status sends past this trips
-/// Telegram 429s. The 30s fallback tick picks up whatever we leave behind.
-const DRAIN_CAP: usize = 12;
-
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -39,10 +35,12 @@ pub(crate) struct WorkerState {
     pub(crate) bot: teloxide::Bot,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
+    common::runtime::build_tokio_runtime()?.block_on(async_main())
+}
 
+async fn async_main() -> anyhow::Result<()> {
     let config = Arc::new(Config::from_env()?);
     init_tracing(&config);
 
@@ -76,21 +74,26 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|me| me.user.username)
         .unwrap_or_else(|| "music_bot_worker".to_owned());
-    let acoustid = config.acoustid_api_key.clone().map(AcoustId::new);
+    let acoustid = config
+        .acoustid_api_key
+        .clone()
+        .map(AcoustId::new)
+        .transpose()?;
     let app = AppState::new(config.clone(), db.clone(), manager, bot_username, acoustid);
     let state = WorkerState { app, bot };
     let worker_id = state.app.worker_id.clone();
 
     // NOTIFY wakes the worker immediately; the 30s tick is the safety net if a
     // notification is lost or the listener is down.
-    let (notify_tx, mut notify_rx) = tokio::sync::mpsc::channel::<()>(64);
-    tokio::spawn(listener_task(config.clone(), notify_tx));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(listener_task(config.clone(), notify.clone()));
     let mut poll = tokio::time::interval(Duration::from_secs(30));
     poll.tick().await; // consume the immediate first tick
     let mut tasks: JoinSet<()> = JoinSet::new();
 
     info!(%worker_id, "worker ready; waiting for jobs");
     ready.store(true, Ordering::Relaxed);
+    drain(&db, &worker_id, &state, &mut tasks).await;
 
     let shutdown_future = shutdown::wait_for_shutdown();
     tokio::pin!(shutdown_future);
@@ -100,10 +103,16 @@ async fn main() -> anyhow::Result<()> {
                 info!("shutdown requested; stopping job claims");
                 break;
             }
-            _ = notify_rx.recv() => {
+            _ = notify.notified() => {
                 drain(&db, &worker_id, &state, &mut tasks).await;
             }
             _ = poll.tick() => {
+                drain(&db, &worker_id, &state, &mut tasks).await;
+            }
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(error) = result {
+                    warn!(%error, "in-flight job task panicked");
+                }
                 drain(&db, &worker_id, &state, &mut tasks).await;
             }
         }
@@ -132,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
 /// Owns the PgListener so reconnection never borrows across the main select.
 /// On any failure it drops the listener and retries with 1s→30s backoff; the
 /// poll tick keeps the worker functional throughout.
-async fn listener_task(config: Arc<Config>, tx: tokio::sync::mpsc::Sender<()>) {
+async fn listener_task(config: Arc<Config>, notify: Arc<tokio::sync::Notify>) {
     let mut backoff = Duration::from_secs(1);
     let mut attempts = 0usize;
     loop {
@@ -142,11 +151,7 @@ async fn listener_task(config: Arc<Config>, tx: tokio::sync::mpsc::Sender<()>) {
                 attempts = 0;
                 loop {
                     match listener.recv().await {
-                        Ok(_) => {
-                            if tx.send(()).await.is_err() {
-                                return;
-                            }
-                        }
+                        Ok(_) => notify.notify_one(),
                         Err(error) => {
                             warn!(%error, "job listener recv failed; reconnecting");
                             break;
@@ -185,7 +190,7 @@ async fn drain(db: &Db, worker_id: &str, state: &WorkerState, tasks: &mut JoinSe
     }
     loop {
         // Stop claiming at the cap; the 30s fallback tick drains the remainder.
-        if tasks.len() >= DRAIN_CAP {
+        if tasks.len() >= state.app.config.worker_drain_cap {
             break;
         }
         match db.claim_next_job(worker_id).await {

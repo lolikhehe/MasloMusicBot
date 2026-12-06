@@ -140,7 +140,11 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
         from.language_code.as_deref(),
         state.config.default_lang,
     );
-    let user = state.db.ensure_user(user_id, preferred).await?;
+    let (user_res, allowed_res) = tokio::join!(
+        state.db.ensure_user(user_id, preferred),
+        state.limiter.allow(user_id),
+    );
+    let user = user_res?;
     let lang = user.lang;
 
     if user.banned && !state.config.is_admin(user_id) {
@@ -148,7 +152,7 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
         return Ok(());
     }
 
-    if !state.limiter.allow(user_id).await? {
+    if !allowed_res? {
         send::send_html(
             &bot,
             msg.chat.id,
@@ -161,7 +165,7 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
     // A bare `/import` asked for the playlist in the next message. Plain text
     // here is `Artist – Title` lines, not a search query or a track link.
     if state.take_pending_import(user_id).await? {
-        return crate::bot::import::handle_import_text(&state, &bot, &msg, text, lang).await;
+        return crate::bot::import::handle_import_text(&state, &bot, &msg, text, &user).await;
     }
 
     // Spec §10: user texts must not be logged beyond debugging, so we log the
@@ -172,31 +176,10 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
 
     match parse_input(&input) {
         ParsedInput::Track(request) => {
-            handle_track(
-                &state,
-                &bot,
-                msg.chat.id,
-                lang,
-                user.quality,
-                user_id,
-                request,
-                user.tags_enabled,
-                user.hq_cover,
-                user.genre_analysis,
-            )
-            .await
+            handle_track(&state, &bot, msg.chat.id, user_id, &user, request).await
         }
         ParsedInput::Album(album) => {
-            handle_album(
-                &state,
-                &bot,
-                msg.chat.id,
-                lang,
-                user.quality,
-                album,
-                user_id,
-            )
-            .await
+            handle_album(&state, &bot, msg.chat.id, lang, album, user_id).await
         }
         ParsedInput::Search(query) => {
             let query = query.trim();
@@ -229,41 +212,22 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_track(
     state: &AppState,
     bot: &Bot,
     chat: ChatId,
-    lang: Lang,
-    quality: u32,
     user_id: i64,
+    user: &common::domain::UserRecord,
     request: TrackRequest,
-    tags_enabled: bool,
-    _hq_cover: bool,
-    genre_analysis: bool,
 ) -> HandlerResult {
-    if try_cache_send(
-        state,
-        bot,
-        chat,
-        &request.key,
-        quality,
-        user_id,
-        tags_enabled,
-        genre_analysis,
-    )
-    .await?
-    {
+    let lang = user.lang;
+    if try_cache_send(state, bot, chat, &request.key, user_id, user).await? {
         return Ok(());
     }
 
     // Downloads now live in the worker. Enqueue a deduped job and let the
     // worker create the status message; the bot sends nothing to the chat here.
     let key = request.key.as_str();
-    if state.db.find_active_job_for_user_key(user_id, key).await? {
-        send::send_html(bot, chat, i18n::job_already_running(lang)).await?;
-        return Ok(());
-    }
     match state
         .db
         .enqueue_job(
@@ -302,10 +266,14 @@ async fn handle_search(
     user_id: i64,
 ) -> HandlerResult {
     let query: String = query.chars().take(200).collect();
-    let progress = send::send_html(bot, chat, i18n::searching(lang)).await?;
+    let (progress_res, search_res) = tokio::join!(
+        send::send_html(bot, chat, i18n::searching(lang)),
+        state.manager.search(&query, 9, search_source),
+    );
+    let progress = progress_res?;
     // The ninth result is only a sentinel: it decides whether the
     // "more results" button appears.
-    let results = match state.manager.search(&query, 9, search_source).await {
+    let results = match search_res {
         Ok(results) => results,
         Err(error) => {
             let _ = edit_html(bot, chat, progress.id, i18n::error(lang, &error)).await;
@@ -321,27 +289,60 @@ async fn handle_search(
     let page: Vec<SearchResult> = results.into_iter().take(8).collect();
     let result_count = page.len();
     let keys: Vec<String> = page.iter().map(|result| result.key.to_string()).collect();
-    let heard = state
-        .db
-        .heard_before(user_id, &keys)
-        .await
-        .unwrap_or_default();
-    let mut rows = search_result_rows(state, user_id, &page, &heard, 0).await?;
-    if has_more {
+
+    let track_ids: Vec<String> = (0..page.len()).map(|_| state.new_selection_id()).collect();
+    let mut db_rows: Vec<(String, String, i64, String)> = Vec::with_capacity(page.len() + 1);
+    for (selection_id, result) in track_ids.iter().zip(&page) {
+        let request = result.clone().into_request();
+        let json = serde_json::to_string(&request)
+            .map_err(|error| common::error::AppError::Other(error.into()))?;
+        db_rows.push((
+            selection_id.clone(),
+            crate::state::selection::TRACK.to_owned(),
+            user_id,
+            json,
+        ));
+    }
+    let page_selection_id = if has_more {
         let selection_id = state.new_selection_id();
-        state
-            .put_selection(
-                &selection_id,
-                crate::state::selection::SEARCH_PAGE,
-                user_id,
-                &SearchPage {
-                    query: query.clone(),
-                    source: search_source,
-                    // pg: buttons carry the offset themselves; stays 0.
-                    offset: 0,
-                },
-            )
-            .await?;
+        let json = serde_json::to_string(&SearchPage {
+            query: query.clone(),
+            source: search_source,
+            // pg: buttons carry the offset themselves; stays 0.
+            offset: 0,
+        })
+        .map_err(|error| common::error::AppError::Other(error.into()))?;
+        db_rows.push((
+            selection_id.clone(),
+            crate::state::selection::SEARCH_PAGE.to_owned(),
+            user_id,
+            json,
+        ));
+        Some(selection_id)
+    } else {
+        None
+    };
+
+    let (heard_res, put_res) = tokio::join!(
+        state.db.heard_before(user_id, &keys),
+        state.db.put_selections(&db_rows),
+    );
+    let heard = heard_res.unwrap_or_default();
+    put_res?;
+
+    let mut rows = Vec::with_capacity(page.len() + 1);
+    for (offset, (selection_id, result)) in track_ids.into_iter().zip(&page).enumerate() {
+        let title = result.meta.display_title();
+        let mut button_text = format!("{}. {}", offset + 1, truncate(&title, 56));
+        if heard.contains(result.key.as_str()) {
+            button_text.push_str(" · ↩");
+        }
+        rows.push(vec![InlineKeyboardButton::callback(
+            button_text,
+            format!("q:{selection_id}"),
+        )]);
+    }
+    if let Some(selection_id) = page_selection_id {
         // One selection backs every page; symbols skip any language.
         rows.push(vec![InlineKeyboardButton::callback(
             "▶",
@@ -413,14 +414,15 @@ pub async fn handle_search_page(
     lang: Lang,
     user_id: i64,
 ) -> HandlerResult {
-    let _ = bot.answer_callback_query(query.id.clone()).await;
+    let (answer_res, page_res) = tokio::join!(
+        bot.answer_callback_query(query.id.clone()),
+        state.get_selection::<SearchPage>(selection_id, crate::state::selection::SEARCH_PAGE),
+    );
+    let _ = answer_res;
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
-    let Some(page) = state
-        .get_selection::<SearchPage>(selection_id, crate::state::selection::SEARCH_PAGE)
-        .await?
-    else {
+    let Some(page) = page_res? else {
         let _ = edit_html(
             bot,
             message.chat.id,
@@ -453,12 +455,38 @@ pub async fn handle_search_page(
         return Ok(());
     }
     let keys: Vec<String> = slice.iter().map(|result| result.key.to_string()).collect();
-    let heard = state
-        .db
-        .heard_before(user_id, &keys)
-        .await
-        .unwrap_or_default();
-    let mut rows = search_result_rows(state, user_id, &slice, &heard, offset).await?;
+    let track_ids: Vec<String> = (0..slice.len()).map(|_| state.new_selection_id()).collect();
+    let mut db_rows: Vec<(String, String, i64, String)> = Vec::with_capacity(slice.len());
+    for (sel_id, result) in track_ids.iter().zip(&slice) {
+        let request = result.clone().into_request();
+        let json = serde_json::to_string(&request)
+            .map_err(|error| common::error::AppError::Other(error.into()))?;
+        db_rows.push((
+            sel_id.clone(),
+            crate::state::selection::TRACK.to_owned(),
+            user_id,
+            json,
+        ));
+    }
+    let (heard_res, put_res) = tokio::join!(
+        state.db.heard_before(user_id, &keys),
+        state.db.put_selections(&db_rows),
+    );
+    let heard = heard_res.unwrap_or_default();
+    put_res?;
+
+    let mut rows = Vec::with_capacity(slice.len() + 1);
+    for (idx, (sel_id, result)) in track_ids.into_iter().zip(&slice).enumerate() {
+        let title = result.meta.display_title();
+        let mut button_text = format!("{}. {}", offset + idx + 1, truncate(&title, 56));
+        if heard.contains(result.key.as_str()) {
+            button_text.push_str(" · ↩");
+        }
+        rows.push(vec![InlineKeyboardButton::callback(
+            button_text,
+            format!("q:{sel_id}"),
+        )]);
+    }
     let mut arrows: Vec<InlineKeyboardButton> = Vec::new();
     if offset > 0 {
         arrows.push(InlineKeyboardButton::callback(
@@ -482,6 +510,15 @@ pub async fn handle_search_page(
         .reply_markup(InlineKeyboardMarkup::new(rows))
         .await;
     Ok(())
+}
+
+pub fn fav_markup_from_added(key: &str, added: bool) -> Option<InlineKeyboardMarkup> {
+    if format!("fav:{key}").len() > 64 {
+        return None;
+    }
+    Some(InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback(if added { "⭐" } else { "☆" }, format!("fav:{key}")),
+    ]]))
 }
 
 /// The ⭐/☆ toggle row under a delivered track. Symbol-only so the hot
@@ -517,12 +554,26 @@ async fn handle_album(
     bot: &Bot,
     chat: ChatId,
     lang: Lang,
-    _quality: u32,
     album_ref: common::domain::AlbumRef,
     user_id: i64,
 ) -> HandlerResult {
-    let progress = send::send_html(bot, chat, i18n::album_loading(lang)).await?;
-    ask_album_confirmation(state, bot, chat, progress.id, lang, &album_ref, user_id).await
+    let (progress_res, album_res) = tokio::join!(
+        send::send_html(bot, chat, i18n::album_loading(lang)),
+        state.manager.resolve_album(&album_ref),
+    );
+    let progress = progress_res?;
+    let album = match album_res {
+        Ok(album) => album,
+        Err(error) => {
+            let _ = edit_html(bot, chat, progress.id, i18n::error(lang, &error)).await;
+            return Ok(());
+        }
+    };
+    if album.tracks.is_empty() {
+        let _ = edit_html(bot, chat, progress.id, i18n::album_empty(lang)).await;
+        return Ok(());
+    }
+    confirm_album(state, bot, chat, progress.id, lang, &album, user_id).await
 }
 
 /// Fetch a collection and ask the user to confirm the download. `progress` is
@@ -646,16 +697,13 @@ pub async fn deliver_album(
     bot: &Bot,
     chat: ChatId,
     progress: MessageId,
-    lang: Lang,
-    quality: u32,
     user_id: i64,
+    user: &common::domain::UserRecord,
     album: common::domain::Album,
-    tags_enabled: bool,
-    hq_cover: bool,
-    genre_analysis: bool,
-    album_info: bool,
     job: Option<(String, Db)>,
 ) -> Result<usize, BoxError> {
+    let lang = user.lang;
+    let quality = user.quality;
     let total = album.tracks.len();
     let title = escape_html(&album.title);
     // Keep the album's identity before `album.tracks` is consumed below; the
@@ -693,9 +741,17 @@ pub async fn deliver_album(
     }
     let started = Instant::now();
 
-    // The album-info toggle sends the cover and facts before the first track.
-    if album_info && let Some(meta) = album.tracks.first().and_then(|track| track.meta.as_ref()) {
-        send_album_info(state, bot, chat, &album, meta).await;
+    // The album-info toggle sends the cover, band photo + bio, and album history before the first track.
+    if user.album_info
+        && let Some(meta) = album.tracks.first().and_then(|track| track.meta.as_ref())
+    {
+        send_album_info(state, bot, chat, &album, meta, lang).await;
+    }
+
+    if let Some((id, db)) = &job
+        && db.job_cancel_requested(id).await.unwrap_or(false)
+    {
+        return Err(cancelled_error().into());
     }
 
     // Hold a slot for the whole download+upload, not just the download part:
@@ -704,15 +760,11 @@ pub async fn deliver_album(
     let send_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
         state.config.max_active_downloads_per_user,
     ));
-    // Cancellation is checked per track via (job id, Db), not just in the
-    // spawn loop; each spawned task owns its own clone.
+    let shared_user = std::sync::Arc::new(user.clone());
+    // Cancellation is checked per track via (job id, Db), not in the spawn loop;
+    // each spawned task checks once it acquires its slot.
     let mut set = tokio::task::JoinSet::new();
     for track in album.tracks {
-        if let Some((id, db)) = &job
-            && db.job_cancel_requested(id).await.unwrap_or(false)
-        {
-            break;
-        }
         let state = state.clone();
         let bot_clone = bot.clone();
         let track_title = track
@@ -722,6 +774,7 @@ pub async fn deliver_album(
             .unwrap_or_else(|| track.key.to_string());
         let send_slots = send_slots.clone();
         let job_clone = job.clone();
+        let user_clone = std::sync::Arc::clone(&shared_user);
         set.spawn(async move {
             let Ok(_permit) = send_slots.acquire().await else {
                 return (
@@ -740,11 +793,8 @@ pub async fn deliver_album(
                 &bot_clone,
                 chat,
                 track,
-                quality,
                 user_id,
-                tags_enabled,
-                hq_cover,
-                genre_analysis,
+                &user_clone,
                 job_clone,
             )
             .await;
@@ -860,88 +910,135 @@ pub async fn send_album_info(
     chat: ChatId,
     album: &common::domain::Album,
     meta: &TrackMeta,
+    lang: Lang,
 ) {
     let performer = meta
         .performer
         .as_deref()
         .map(str::trim)
         .filter(|artist| !artist.is_empty());
-    let facts = state.manager.album_facts(album).await;
-    // The album-level name from the catalog is fresher than a track's performer.
-    let artist = facts
-        .as_ref()
-        .and_then(|facts| facts.artist.as_deref())
-        .map(str::trim)
-        .filter(|artist| !artist.is_empty())
-        .or(performer);
-    let Some(artist) = artist else {
-        return;
-    };
-    // Long-form text goes in separate messages: photo captions stop at 1024
-    // characters, plain messages at 4096.
-    let (bio, wiki) = match &state.lastfm {
-        Some(client) => {
-            let bio = client.artist_bio(artist).await.ok().flatten();
-            let wiki = client.album_wiki(artist, &album.title).await.ok().flatten();
-            (bio, wiki)
-        }
-        None => (None, None),
-    };
-    let caption = album_info_caption(&album.title, artist, facts.as_ref());
-    match meta
+    let cover_url = meta
         .thumbnail_url
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty())
-    {
-        Some(url) => {
-            // Apple artwork is stored at 600x600; the CDN serves the same asset
-            // at any size. Deezer thumbnails are already 1000px (`cover_xl`).
-            let url = hq_cover_url(url);
-            match providers::http::fetch_bytes(&state.http, &url, 8 * 1024 * 1024).await {
-                Some(bytes) => {
-                    let _ = bot
-                        .send_photo(chat, InputFile::memory(bytes))
-                        .caption(caption)
-                        .parse_mode(ParseMode::Html)
-                        .await;
-                }
-                None => {
-                    let _ = send::send_html(bot, chat, caption).await;
-                }
+        .map(hq_cover_url);
+    let (facts, cover_bytes, prefetched_dossier) = tokio::join!(
+        state.manager.album_facts(album),
+        async {
+            match cover_url.as_deref() {
+                Some(url) => providers::http::fetch_bytes(&state.http, url, 8 * 1024 * 1024).await,
+                None => None,
             }
+        },
+        async {
+            match performer {
+                Some(p) => Some(state.metadata.album_dossier(p, &album.title, lang).await),
+                None => None,
+            }
+        },
+    );
+    // The album-level name from the catalog is fresher than a track's performer.
+    let catalog_artist = facts
+        .as_ref()
+        .and_then(|facts| facts.artist.as_deref())
+        .map(str::trim)
+        .filter(|artist| !artist.is_empty());
+    let Some(artist) = catalog_artist.or(performer) else {
+        return;
+    };
+    let dossier = match prefetched_dossier {
+        Some(d) if performer == Some(artist) => d,
+        _ => {
+            state
+                .metadata
+                .album_dossier(artist, &album.title, lang)
+                .await
+        }
+    };
+
+    // 1. Photo 1: Album cover + catalog facts caption (or HTML fallback if no cover).
+    let caption = album_info_caption(&album.title, artist, facts.as_ref());
+    match cover_bytes {
+        Some(bytes) => {
+            let _ = bot
+                .send_photo(chat, InputFile::memory(bytes))
+                .caption(caption)
+                .parse_mode(ParseMode::Html)
+                .await;
         }
         None => {
             let _ = send::send_html(bot, chat, caption).await;
         }
     }
-    send_info_sections(
-        bot,
-        chat,
-        artist,
-        &album.title,
-        bio.as_deref(),
-        wiki.as_deref(),
-    )
-    .await;
+
+    // 2. Photo 2: Band/group photo from pool (or Deezer artist fallback) + localized artist bio.
+    let mut photo_pool = dossier.band_photos;
+    if photo_pool.is_empty()
+        && let Some(deezer_artist_art) = state
+            .manager
+            .artwork_url(providers::external::ArtworkKind::Artist, artist)
+            .await
+    {
+        photo_pool.push(deezer_artist_art);
+    }
+    let band_photo = pick_and_fetch_band_photo(&state.http, &photo_pool).await;
+    let bio_html = dossier
+        .bio
+        .as_deref()
+        .map(|bio| info_section("👤", artist, bio));
+    match (band_photo, bio_html) {
+        (Some(bytes), Some(html)) if html.encode_utf16().count() <= 1000 => {
+            let _ = bot
+                .send_photo(chat, InputFile::memory(bytes))
+                .caption(html)
+                .parse_mode(ParseMode::Html)
+                .await;
+        }
+        (Some(bytes), Some(html)) => {
+            let short_caption = format!("👤 <b>{}</b>", escape_html(artist.trim()));
+            let _ = bot
+                .send_photo(chat, InputFile::memory(bytes))
+                .caption(short_caption)
+                .parse_mode(ParseMode::Html)
+                .await;
+            let _ = send::send_html(bot, chat, html).await;
+        }
+        (Some(bytes), None) => {
+            let short_caption = format!("👤 <b>{}</b>", escape_html(artist.trim()));
+            let _ = bot
+                .send_photo(chat, InputFile::memory(bytes))
+                .caption(short_caption)
+                .parse_mode(ParseMode::Html)
+                .await;
+        }
+        (None, Some(html)) => {
+            let _ = send::send_html(bot, chat, html).await;
+        }
+        (None, None) => {}
+    }
+
+    // 3. Message 3: Localized album history as a separate HTML message.
+    if let Some(history) = dossier.album_history.as_deref() {
+        let _ = send::send_html(bot, chat, info_section("💿", &album.title, history)).await;
+    }
 }
 
-/// Artist bio and album wiki as their own messages, so neither is cut short by
-/// the 1024-character caption limit on the cover photo.
-async fn send_info_sections(
-    bot: &Bot,
-    chat: ChatId,
-    artist: &str,
-    title: &str,
-    bio: Option<&str>,
-    wiki: Option<&str>,
-) {
-    if let Some(bio) = bio {
-        let _ = send::send_html(bot, chat, info_section("👤", artist, bio)).await;
+/// Rotate the starting index through `pool` and fetch the first working photo.
+async fn pick_and_fetch_band_photo(client: &reqwest::Client, pool: &[String]) -> Option<Vec<u8>> {
+    if pool.is_empty() {
+        return None;
     }
-    if let Some(wiki) = wiki {
-        let _ = send::send_html(bot, chat, info_section("💿", title, wiki)).await;
+    let start = (common::time::unix_now().unsigned_abs() as usize) % pool.len();
+    for offset in 0..pool.len() {
+        let url = &pool[(start + offset) % pool.len()];
+        if let Some(bytes) = providers::http::fetch_bytes(client, url, 8 * 1024 * 1024).await
+            && bytes.len() > 512
+        {
+            return Some(bytes);
+        }
     }
+    None
 }
 
 /// One long-form info section. Telegram's text limit applies per message, so
@@ -1117,20 +1214,15 @@ pub async fn fetch_genres(state: &AppState, meta: &TrackMeta) -> Vec<String> {
     if let Some(cached) = state.genre_cache.get(&cache_key).await {
         return cached;
     }
-    let mut tags: Vec<String> = Vec::new();
     let artist = clean.performer.as_deref().unwrap_or("");
-    if let Some(lastfm) = &state.lastfm {
-        match lastfm.track_tags(artist, &clean.title).await {
-            Ok(found) => tags = found,
-            Err(error) => debug!(%error, "last.fm genre lookup failed; trying iTunes"),
-        }
-    }
+    let mut tags = state.metadata.track_genres(artist, &clean.title).await;
     if tags.is_empty()
         && let Some((genre, _album)) = state
             .manager
             .itunes_tags(&clean.search_query(), clean.duration_secs)
             .await
     {
+        debug!(genre, "using iTunes genre fallback");
         tags.push(genre);
     }
     let tags = clean_genres(tags, 8);
@@ -1177,18 +1269,22 @@ pub fn tags_caption(meta: &TrackMeta, tags_enabled: bool) -> Option<String> {
 
 /// Serve a cache entry if possible. A stale `file_id` is purged so the caller
 /// can fall back to a fresh download.
-#[allow(clippy::too_many_arguments)]
 pub async fn try_cache_send(
     state: &AppState,
     bot: &Bot,
     chat: ChatId,
     key: &TrackKey,
-    quality: u32,
     user_id: i64,
-    tags_enabled: bool,
-    genre_analysis: bool,
+    user: &common::domain::UserRecord,
 ) -> Result<bool, BoxError> {
-    let Some(cached) = state.manager.get_cached(key, quality).await? else {
+    let quality = user.quality;
+    let tags_enabled = user.tags_enabled;
+    let genre_analysis = user.genre_analysis;
+    let (cached_res, fav_markup) = tokio::join!(
+        state.manager.get_cached(key, quality),
+        fav_markup_for(&state.db, user_id, key.as_str()),
+    );
+    let Some(cached) = cached_res? else {
         return Ok(false);
     };
     // Genre enrichment (Last.fm up to ~6 s + iTunes ~5 s) must not sit on the
@@ -1197,10 +1293,9 @@ pub async fn try_cache_send(
     // tags actually changed it. Analyzer-only enrichment stays in that task.
     let caption_meta = cached.meta.clone();
     let caption = tags_caption(&caption_meta, tags_enabled);
-    let fav_markup = fav_markup_for(&state.db, user_id, key.as_str()).await;
     match send::send_cached(bot, chat, &cached, caption.clone(), fav_markup.clone()).await {
         Ok(message_id) => {
-            state.maybe_track_deletion(user_id, chat, message_id);
+            state.maybe_track_deletion(user_id, chat, message_id, user.auto_delete_hours);
             state.manager.touch_cached(key, quality).await;
             state
                 .remember_track(user_id, &caption_meta, key, cached.provider)
@@ -1287,32 +1382,21 @@ pub async fn try_cache_send(
 }
 
 /// Shared delivery path for direct requests, search callbacks and albums.
-#[allow(clippy::too_many_arguments)]
 pub async fn deliver_track_inner(
     state: &AppState,
     bot: &Bot,
     chat: ChatId,
     request: TrackRequest,
-    quality: u32,
     user_id: i64,
-    tags_enabled: bool,
-    hq_cover: bool,
-    genre_analysis: bool,
+    user: &common::domain::UserRecord,
     job: Option<(String, Db)>,
 ) -> Result<Delivery, BoxError> {
+    let quality = user.quality;
+    let tags_enabled = user.tags_enabled;
+    let hq_cover = user.hq_cover;
+    let genre_analysis = user.genre_analysis;
     let enrich = tags_enabled || genre_analysis;
-    if try_cache_send(
-        state,
-        bot,
-        chat,
-        &request.key,
-        quality,
-        user_id,
-        tags_enabled,
-        genre_analysis,
-    )
-    .await?
-    {
+    if try_cache_send(state, bot, chat, &request.key, user_id, user).await? {
         return Ok(Delivery::Cached);
     }
 
@@ -1362,18 +1446,7 @@ pub async fn deliver_track_inner(
         .record(download_started.elapsed().as_secs_f64());
 
     // Another request may have finished while we downloaded.
-    if try_cache_send(
-        state,
-        bot,
-        chat,
-        &request.key,
-        quality,
-        user_id,
-        tags_enabled,
-        genre_analysis,
-    )
-    .await?
-    {
+    if try_cache_send(state, bot, chat, &request.key, user_id, user).await? {
         return Ok(Delivery::Cached);
     }
 
@@ -1383,16 +1456,21 @@ pub async fn deliver_track_inner(
         return Err(cancelled_error().into());
     }
 
-    if let Ok((format, normalize)) = state.db.audio_prefs(user_id).await {
-        downloader::postprocess_audio(&mut prepared, &format, normalize, &state.config.ffmpeg_path)
-            .await;
-    }
+    let (_, fav_markup) = tokio::join!(
+        downloader::postprocess_audio(
+            &mut prepared,
+            &user.audio_format,
+            user.normalize_audio,
+            &state.config.ffmpeg_path,
+            state.config.ffmpeg_threads,
+        ),
+        fav_markup_for(&state.db, user_id, request.key.as_str()),
+    );
 
     metrics::counter!("music_bot_uploads_total").increment(1);
     let caption =
         caption_with_flac_fallback(tags_caption(&prepared.meta, tags_enabled), flac_fell_back);
     let upload_started = Instant::now();
-    let fav_markup = fav_markup_for(&state.db, user_id, request.key.as_str()).await;
     let message = match send::send_prepared(bot, chat, &prepared, caption, fav_markup).await {
         Ok(message) => message,
         Err(error) => {
@@ -1400,7 +1478,7 @@ pub async fn deliver_track_inner(
             return Err(error.into());
         }
     };
-    state.maybe_track_deletion(user_id, chat, message.id);
+    state.maybe_track_deletion(user_id, chat, message.id, user.auto_delete_hours);
     metrics::histogram!("music_bot_upload_seconds").record(upload_started.elapsed().as_secs_f64());
 
     let Some((file_id, file_unique_id)) = send::extract_file_id(&message) else {
@@ -1428,21 +1506,11 @@ pub async fn deliver_track_inner(
     {
         warn!(%error, key = %request.key, "could not cache uploaded track");
     }
-    if genre_analysis {
-        let track_key = request.key.to_string();
-        if let Err(error) = state
-            .db
-            .record_genres(user_id, &track_key, &prepared.meta.genres)
-            .await
-        {
-            warn!(%error, key = %request.key, "could not record genres for upload");
-        }
-    }
     state
         .remember_track(user_id, &prepared.meta, &request.key, request.provider)
         .await;
     // Same reasoning as the cache-hit path: the upload already succeeded, so
-    // history bookkeeping must not delay the handler's response.
+    // history and genre bookkeeping must not delay the handler's response.
     let record_state = state.clone();
     let record_key = request.key.to_string();
     let record_meta = prepared.meta.clone();
@@ -1460,36 +1528,28 @@ pub async fn deliver_track_inner(
         {
             warn!(%error, key = %record_key, "could not record listen for upload");
         }
+        if genre_analysis
+            && let Err(error) = record_state
+                .db
+                .record_genres(user_id, &record_key, &record_meta.genres)
+                .await
+        {
+            warn!(%error, key = %record_key, "could not record genres for upload");
+        }
     });
     Ok(Delivery::Uploaded)
 }
 
 /// Delivery without a persistent job (callbacks and inline results).
-#[allow(clippy::too_many_arguments)]
 pub async fn deliver_track(
     state: &AppState,
     bot: &Bot,
     chat: ChatId,
     request: TrackRequest,
-    quality: u32,
     user_id: i64,
-    tags_enabled: bool,
-    hq_cover: bool,
-    genre_analysis: bool,
+    user: &common::domain::UserRecord,
 ) -> Result<Delivery, BoxError> {
-    deliver_track_inner(
-        state,
-        bot,
-        chat,
-        request,
-        quality,
-        user_id,
-        tags_enabled,
-        hq_cover,
-        genre_analysis,
-        None,
-    )
-    .await
+    deliver_track_inner(state, bot, chat, request, user_id, user, None).await
 }
 
 pub async fn edit_html(

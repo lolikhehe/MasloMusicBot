@@ -96,7 +96,7 @@ pub fn decode_claimed(job: &ClaimedJob) -> anyhow::Result<JobSpec> {
     }
 }
 
-/// yt-dlp stderr can embed enclosure URLs carrying tokens; never persist or log
+/// ytdlprs stderr can embed enclosure URLs carrying tokens; never persist or log
 /// them verbatim. Keep only the first line, redact URLs, cap at 200 chars.
 fn short_error(e: &impl Display) -> String {
     let raw = e.to_string();
@@ -121,6 +121,14 @@ fn short_error(e: &impl Display) -> String {
     safe
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Run one claimed job. The guard's `Drop` marks an unwind as failed, so a
 /// panic anywhere below still settles the ledger row.
 pub async fn execute(ws: WorkerState, job: ClaimedJob) -> anyhow::Result<()> {
@@ -129,36 +137,30 @@ pub async fn execute(ws: WorkerState, job: ClaimedJob) -> anyhow::Result<()> {
     // Long jobs (e.g. a 25-track album) outlive the 900s lease; touch it every
     // 60s so a process restart cannot requeue a row we are still delivering.
     let hb_guard = guard.clone();
-    let hb = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let _hb = AbortOnDrop(tokio::spawn(async move {
+        let interval = Duration::from_secs(60);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             hb_guard.heartbeat("downloading").await;
         }
-    });
-    let result = async {
-        let spec = decode_claimed(&job)?;
-        match spec {
-            JobSpec::Track { request, chat_id } => {
-                execute_track(&ws, &guard, request, chat_id).await
-            }
-            JobSpec::Album {
-                album,
-                chat_id,
-                card_id,
-            } => execute_album(&ws, &guard, album, chat_id, card_id).await,
-            JobSpec::Zip {
-                source,
-                id,
-                chat_id,
-                card_id,
-            } => execute_zip(&ws, &guard, source, id, chat_id, card_id).await,
-        }
+    }));
+    let spec = decode_claimed(&job)?;
+    match spec {
+        JobSpec::Track { request, chat_id } => execute_track(&ws, &guard, request, chat_id).await,
+        JobSpec::Album {
+            album,
+            chat_id,
+            card_id,
+        } => execute_album(&ws, &guard, album, chat_id, card_id).await,
+        JobSpec::Zip {
+            source,
+            id,
+            chat_id,
+            card_id,
+        } => execute_zip(&ws, &guard, source, id, chat_id, card_id).await,
     }
-    .await;
-    hb.abort();
-    result
 }
 
 /// Best-effort speed sample publication: the manager's rolling mean is global,
@@ -191,11 +193,8 @@ async fn execute_track(
         &ws.bot,
         chat,
         request,
-        user.quality,
         guard.user_id,
-        user.tags_enabled,
-        user.hq_cover,
-        user.genre_analysis,
+        &user,
         Some((guard.id.clone(), db.clone())),
     )
     .await;
@@ -250,14 +249,9 @@ async fn execute_album(
         &ws.bot,
         chat,
         status.id,
-        lang,
-        user.quality,
         guard.user_id,
+        &user,
         album,
-        user.tags_enabled,
-        user.hq_cover,
-        user.genre_analysis,
-        user.album_info,
         Some((guard.id.clone(), db.clone())),
     )
     .await;
@@ -296,10 +290,14 @@ struct ZipCleanupGuard {
     status_id: MessageId,
     job_id: String,
     worker_id: String,
+    armed: bool,
 }
 
 impl Drop for ZipCleanupGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let db = self.db.clone();
         let bot = self.bot.clone();
         let chat = self.chat;
@@ -352,13 +350,14 @@ async fn execute_zip(
         }
     };
     let status_id = status.id;
-    let _cleanup = ZipCleanupGuard {
+    let mut cleanup = ZipCleanupGuard {
         db: db.clone(),
         bot: ws.bot.clone(),
         chat,
         status_id,
         job_id: guard.id.clone(),
         worker_id: ws.app.worker_id.clone(),
+        armed: true,
     };
 
     // Inner work returns error text to report (`None` on success). All exit
@@ -386,16 +385,15 @@ async fn execute_zip(
                 .iter()
                 .filter_map(|track| track.meta.as_ref()?.duration_secs)
                 .collect();
-            let mut cached = 0usize;
-            for key in &keys {
-                if ws.app.manager.get_cached(key, quality).await?.is_some() {
-                    cached += 1;
-                }
-            }
-            Ok::<_, AppError>((album.title, keys, cached, durations))
+            let cached_rows = db.tracks_for_keys(&keys, quality).await?;
+            let cached_map: std::collections::HashMap<_, _> = cached_rows
+                .into_iter()
+                .map(|track| (track.key.clone(), track))
+                .collect();
+            Ok::<_, AppError>((album.title, keys, cached_map, durations))
         })
         .await;
-        let (title, keys, cached, durations) = match resolved {
+        let (title, keys, cached_map, durations) = match resolved {
             Ok(Ok(resolved)) => resolved,
             Ok(Err(error)) => {
                 return Some(i18n::error(
@@ -410,7 +408,7 @@ async fn execute_zip(
                 ));
             }
         };
-        if cached == 0 {
+        if cached_map.is_empty() {
             return Some(i18n::album_pack_no_tracks(lang).to_owned());
         }
         let base = i18n::album_packing(lang).to_owned();
@@ -427,7 +425,7 @@ async fn execute_zip(
             Some(estimate) => {
                 let eta = i18n::download_eta(lang, estimate);
                 let _ = edit_html(&ws.bot, chat, status_id, format!("{base} {eta}")).await;
-                Some(spawn_download_countdown(
+                Some(AbortOnDrop(spawn_download_countdown(
                     &ws.bot,
                     chat,
                     status_id,
@@ -435,7 +433,7 @@ async fn execute_zip(
                     (estimate.ceil() as u64).max(1),
                     lang,
                     true,
-                ))
+                )))
             }
             None => {
                 let _ = edit_html(&ws.bot, chat, status_id, base).await;
@@ -444,13 +442,12 @@ async fn execute_zip(
         };
         let result = tokio::time::timeout(
             Duration::from_secs(10 * 60),
-            ws.app.manager.zip_album(&keys, quality, hq_cover),
+            ws.app
+                .manager
+                .zip_album(&keys, cached_map, quality, hq_cover),
         )
         .await;
-        if let Some(handle) = &countdown {
-            handle.abort();
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
+        drop(countdown);
         match result {
             Ok(Ok(outcome)) => {
                 let safe: String = title
@@ -465,7 +462,7 @@ async fn execute_zip(
                     .collect();
                 let filename = format!("{}.zip", handlers::truncate(&safe, 80));
                 let caption = i18n::albums_item(lang, &escape_html(&title), outcome.tracks as u32);
-                let input = InputFile::memory(outcome.bytes).file_name(filename);
+                let input = InputFile::file(&outcome.path).file_name(filename);
                 match ws
                     .bot
                     .send_document(chat, input)
@@ -474,7 +471,12 @@ async fn execute_zip(
                     .await
                 {
                     Ok(message) => {
-                        ws.app.maybe_track_deletion(guard.user_id, chat, message.id);
+                        ws.app.maybe_track_deletion(
+                            guard.user_id,
+                            chat,
+                            message.id,
+                            user.auto_delete_hours,
+                        );
                     }
                     Err(error) => {
                         warn!(%error, job_id = %guard.id, "album ZIP upload failed");
@@ -504,6 +506,7 @@ async fn execute_zip(
     }
     .await;
 
+    cleanup.armed = false;
     let _ = ws.bot.delete_message(chat, status_id).await;
     if guard.cancelled().await {
         guard.finish("cancelled", None).await;

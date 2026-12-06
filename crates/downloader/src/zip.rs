@@ -1,9 +1,15 @@
-//! In-memory album archiving: a ZIP writer with a byte budget and a filename
-//! sanitizer. Audio is already compressed, so entries are STORED (no deflate).
+//! Streaming album archiving: a ZIP writer backed by a temp file with a byte
+//! budget and a filename sanitizer. Audio is already compressed, so entries are
+//! STORED (no deflate).
 
 use async_zip::tokio::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
 use common::error::{AppError, AppResult};
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio_util::compat::FuturesAsyncWriteCompatExt;
 
 /// Hard caps for the "album as one ZIP" feature. Local Bot API allows up to
 /// 2 GB uploads; these limits stay far below that.
@@ -11,58 +17,84 @@ pub const MAX_ZIP_TRACKS: usize = 25;
 pub const MAX_ZIP_BYTES: u64 = 900_000_000;
 
 pub struct ZipOutcome {
-    pub bytes: Vec<u8>,
+    pub path: PathBuf,
     pub tracks: usize,
+    pub(crate) _dir: TempDir,
+    pub(crate) _permit: Option<OwnedSemaphorePermit>,
 }
 
-/// A ZIP writer over an in-memory tokio sink, bounded by a byte budget counted
-/// as the sum of the raw entry sizes (archive overhead is negligible at our
-/// scale).
+/// A ZIP writer over a temporary file, bounded by a byte budget counted as the
+/// sum of the raw entry sizes (archive overhead is negligible at our scale).
 pub struct ZipWriter {
-    writer: ZipFileWriter<Vec<u8>>,
+    writer: ZipFileWriter<BufWriter<tokio::fs::File>>,
+    dir: TempDir,
+    path: PathBuf,
     budget: u64,
     used: u64,
 }
 
 impl ZipWriter {
-    pub fn new(budget: u64) -> Self {
-        Self::with_capacity(budget, 0)
-    }
-
-    /// Reserve the output buffer up front so a large archive doesn't repeatedly
-    /// reallocate (and transiently hold two copies of a growing 900 MB Vec).
-    pub fn with_capacity(budget: u64, capacity: usize) -> Self {
-        Self {
-            writer: ZipFileWriter::with_tokio(Vec::with_capacity(capacity)),
+    pub async fn create_in(tmp_dir: &Path, budget: u64) -> AppResult<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("zip-")
+            .tempdir_in(tmp_dir)
+            .map_err(|error| AppError::Message(format!("cannot create zip temp dir: {error}")))?;
+        let path = dir.path().join("album.zip");
+        let file = tokio::fs::File::create(&path).await?;
+        let writer = ZipFileWriter::with_tokio(BufWriter::with_capacity(64 * 1024, file));
+        Ok(Self {
+            writer,
+            dir,
+            path,
             budget,
             used: 0,
-        }
+        })
     }
 
-    pub async fn add_file(&mut self, name: &str, data: &[u8]) -> AppResult<()> {
-        let next = self.used.saturating_add(data.len() as u64);
+    pub async fn add_file_from_path(&mut self, name: &str, path: &Path) -> AppResult<()> {
+        let size = tokio::fs::metadata(path).await?.len();
+        let next = self.used.saturating_add(size);
         if next > self.budget {
             return Err(AppError::Message(format!(
                 "zip too large: {next} bytes would exceed the {} byte budget",
                 self.budget
             )));
         }
+        let file = tokio::fs::File::open(path).await?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let entry = ZipEntryBuilder::new(name.to_owned().into(), Compression::Stored);
-        self.writer
-            .write_entry_whole(entry, data)
+        let entry_writer = self
+            .writer
+            .write_entry_stream(entry)
             .await
             .map_err(|error| AppError::Other(Box::new(error)))?;
-        self.used = next;
+        let mut compat = entry_writer.compat_write();
+        let copied = tokio::io::copy_buf(&mut reader, &mut compat).await?;
+        let final_used = self.used.saturating_add(copied);
+        if final_used > self.budget {
+            return Err(AppError::Message(format!(
+                "zip too large: {final_used} bytes would exceed the {} byte budget",
+                self.budget
+            )));
+        }
+        compat
+            .into_inner()
+            .close()
+            .await
+            .map_err(|error| AppError::Other(Box::new(error)))?;
+        self.used = final_used;
         Ok(())
     }
 
-    pub async fn finish(self) -> AppResult<Vec<u8>> {
-        let sink = self
+    pub async fn finish(self) -> AppResult<(TempDir, PathBuf)> {
+        let compat = self
             .writer
             .close()
             .await
             .map_err(|error| AppError::Other(Box::new(error)))?;
-        Ok(sink.into_inner())
+        let mut buf = compat.into_inner();
+        buf.flush().await?;
+        Ok((self.dir, self.path))
     }
 }
 
@@ -135,30 +167,48 @@ mod tests {
 
     #[tokio::test]
     async fn writes_two_entries_with_zip_header() {
-        let mut writer = ZipWriter::new(MAX_ZIP_BYTES);
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut writer = ZipWriter::create_in(root.path(), MAX_ZIP_BYTES)
+            .await
+            .expect("create");
+        let a = root.path().join("a.m4a");
+        let b = root.path().join("b.m4a");
+        tokio::fs::write(&a, b"aaa").await.expect("write a");
+        tokio::fs::write(&b, b"bbb").await.expect("write b");
         writer
-            .add_file("01 - a.m4a", b"aaa")
+            .add_file_from_path("01 - a.m4a", &a)
             .await
             .expect("first entry");
         writer
-            .add_file("02 - b.m4a", b"bbb")
+            .add_file_from_path("02 - b.m4a", &b)
             .await
             .expect("second entry");
-        let bytes = writer.finish().await.expect("finish");
+        let (_dir, path) = writer.finish().await.expect("finish");
+        let bytes = tokio::fs::read(&path).await.expect("read zip");
         assert!(bytes.starts_with(b"PK\x03\x04"));
-        let outcome = ZipOutcome { bytes, tracks: 2 };
+        let outcome = ZipOutcome {
+            path,
+            tracks: 2,
+            _dir,
+            _permit: None,
+        };
         assert_eq!(outcome.tracks, 2);
     }
 
     #[tokio::test]
     async fn budget_rejects_entry_that_crosses_cap() {
-        let mut writer = ZipWriter::new(4);
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut writer = ZipWriter::create_in(root.path(), 4).await.expect("create");
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        tokio::fs::write(&a, b"123").await.expect("write a");
+        tokio::fs::write(&b, b"123").await.expect("write b");
         writer
-            .add_file("a", b"123")
+            .add_file_from_path("a", &a)
             .await
             .expect("first entry fits");
         let error = writer
-            .add_file("b", b"123")
+            .add_file_from_path("b", &b)
             .await
             .expect_err("second exceeds budget");
         assert!(error.to_string().contains("too large"));

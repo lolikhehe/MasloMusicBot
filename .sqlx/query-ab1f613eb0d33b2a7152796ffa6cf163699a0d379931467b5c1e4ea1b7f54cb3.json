@@ -1,18 +1,13 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT payload, expires_at FROM selections WHERE id = $1 AND kind = $2",
+  "query": "SELECT payload::text AS \"payload!\", expires_at FROM selections WHERE id = $1 AND kind = $2",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "payload",
-        "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "selections",
-            "name": "payload"
-          }
-        }
+        "name": "payload!",
+        "type_info": "Text",
+        "origin": "Expression"
       },
       {
         "ordinal": 1,
@@ -33,9 +28,9 @@
       ]
     },
     "nullable": [
-      false,
+      null,
       false
     ]
   },
-  "hash": "0edebf7541c4696ba3e80b630c6258aa29817145613710844c4a6bf1c5d1f550"
+  "hash": "ab1f613eb0d33b2a7152796ffa6cf163699a0d379931467b5c1e4ea1b7f54cb3"
 }

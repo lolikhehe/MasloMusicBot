@@ -108,7 +108,7 @@ impl FeedClient {
                 request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
             }
 
-            let mut response = match request.send().await {
+            let response = match request.send().await {
                 Ok(response) => response,
                 // Never use the error's Display: reqwest embeds the full URL.
                 Err(error) => {
@@ -140,23 +140,12 @@ impl FeedClient {
             let next_etag = header_string(&response, reqwest::header::ETAG);
             let next_last_modified = header_string(&response, reqwest::header::LAST_MODIFIED);
 
-            if response
-                .content_length()
-                .is_some_and(|length| length > BODY_CAP_BYTES)
-            {
-                return Err(FeedError::TooLarge);
-            }
-            let capacity = response
-                .content_length()
-                .unwrap_or(64 * 1024)
-                .min(256 * 1024) as usize;
-            let mut bytes = Vec::with_capacity(capacity);
-            while let Some(chunk) = response.chunk().await.map_err(|_| FeedError::Network)? {
-                if bytes.len() as u64 + chunk.len() as u64 > BODY_CAP_BYTES {
-                    return Err(FeedError::TooLarge);
-                }
-                bytes.extend_from_slice(&chunk);
-            }
+            let bytes = crate::http::read_bounded(response, BODY_CAP_BYTES)
+                .await
+                .map_err(|err| match err {
+                    crate::http::ReadBoundedError::TooLarge => FeedError::TooLarge,
+                    crate::http::ReadBoundedError::Transport => FeedError::Network,
+                })?;
 
             return parse_snapshot(&bytes, &current, next_etag, next_last_modified);
         }
@@ -257,31 +246,45 @@ fn episode_from_entry(entry: &Entry) -> Option<Episode> {
 /// RSS puts `<enclosure>` in `Entry.media`, Atom puts `rel="enclosure"` in
 /// `Entry.links`, so both have to be considered.
 fn pick_url(entry: &Entry) -> Option<String> {
-    let mut candidates: Vec<(String, bool)> = Vec::new();
+    let mut first_http: Option<&str> = None;
     for link in &entry.links {
+        if !is_http(&link.href) {
+            continue;
+        }
         let audio = link.rel.as_deref() == Some("enclosure")
             || link
                 .media_type
                 .as_deref()
                 .is_some_and(|mime| mime.starts_with("audio/"));
-        candidates.push((link.href.clone(), audio));
+        if audio {
+            return Some(link.href.clone());
+        }
+        if first_http.is_none() {
+            first_http = Some(&link.href);
+        }
     }
+    let mut first_media_http: Option<&Url> = None;
     for media in &entry.media {
         for content in &media.content {
-            if let Some(url) = &content.url {
+            if let Some(url) = &content.url
+                && matches!(url.scheme(), "http" | "https")
+            {
                 let audio = content
                     .content_type
                     .as_ref()
                     .is_some_and(|mime| mime.essence_str().starts_with("audio/"));
-                candidates.push((url.to_string(), audio));
+                if audio {
+                    return Some(url.as_str().to_owned());
+                }
+                if first_media_http.is_none() {
+                    first_media_http = Some(url);
+                }
             }
         }
     }
-    candidates
-        .iter()
-        .find(|(url, audio)| *audio && is_http(url))
-        .or_else(|| candidates.iter().find(|(url, _)| is_http(url)))
-        .map(|(url, _)| url.clone())
+    first_http
+        .map(str::to_owned)
+        .or_else(|| first_media_http.map(|u| u.as_str().to_owned()))
 }
 
 fn is_http(url: &str) -> bool {

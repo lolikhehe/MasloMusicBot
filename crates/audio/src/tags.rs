@@ -62,22 +62,32 @@ pub async fn prepare_cover(
     };
     debug!(source_side, high_quality, "cover source selected");
 
-    let source = dir.join("cover_source");
-    if let Err(error) = tokio::fs::write(&source, &bytes).await {
-        debug!(%error, "could not write cover source");
-        return CoverFiles::default();
-    }
-
     // Default quality: one small file serves both purposes.
     if !high_quality {
         let output = dir.join("cover.jpg");
         if is_jpeg(&bytes) && bytes.len() <= MAX_COVER_BYTES {
-            if tokio::fs::copy(&source, &output).await.is_ok() {
+            if tokio::fs::write(&output, &bytes).await.is_ok() {
                 return CoverFiles {
                     embedded: Some(output.clone()),
                     thumbnail: Some(output),
                 };
             }
+            return CoverFiles::default();
+        }
+        if let Some(encoded) =
+            resize_cover_in_rust(bytes.clone(), 320, 82, MAX_COVER_BYTES, 240, 72).await
+        {
+            if tokio::fs::write(&output, &encoded).await.is_ok() {
+                return CoverFiles {
+                    embedded: Some(output.clone()),
+                    thumbnail: Some(output),
+                };
+            }
+            return CoverFiles::default();
+        }
+        let source = dir.join("cover_source");
+        if let Err(error) = tokio::fs::write(&source, &bytes).await {
+            debug!(%error, "could not write cover source");
             return CoverFiles::default();
         }
         if convert_cover(ffmpeg, &source, &output, LQ_SCALE, "4")
@@ -100,23 +110,64 @@ pub async fn prepare_cover(
     // HQ: a real 1000 px cover embedded in the audio, independent of the
     // 200 KB ceiling on Telegram's thumbnail.
     let embedded = dir.join("cover_embedded.jpg");
-    if convert_cover(ffmpeg, &source, &embedded, HQ_SCALE, "2")
-        .await
-        .is_err()
+    let thumbnail = dir.join("cover_thumb.jpg");
+    if is_jpeg(&bytes)
+        && (1..=1000).contains(&source_side)
+        && bytes.len() as u64 <= MAX_EMBEDDED_COVER_BYTES
     {
-        return CoverFiles::default();
-    }
-    if file_size(&embedded).await > MAX_EMBEDDED_COVER_BYTES {
-        warn!("1000px cover is unusually large; re-encoding at lower quality");
-        if convert_cover(ffmpeg, &source, &embedded, HQ_SCALE, "4")
+        if let Err(error) = tokio::fs::write(&embedded, &bytes).await {
+            debug!(%error, "could not write embedded cover");
+            return CoverFiles::default();
+        }
+        if let Some(thumb_bytes) =
+            resize_cover_in_rust(bytes, 320, 82, MAX_COVER_BYTES, 240, 72).await
+        {
+            let thumb = if tokio::fs::write(&thumbnail, &thumb_bytes).await.is_ok() {
+                Some(thumbnail)
+            } else {
+                None
+            };
+            return CoverFiles {
+                embedded: Some(embedded),
+                thumbnail: thumb,
+            };
+        }
+    } else if let Some((emb_bytes, thumb_bytes)) = resize_hq_pair_in_rust(bytes.clone()).await {
+        if let Err(error) = tokio::fs::write(&embedded, &emb_bytes).await {
+            debug!(%error, "could not write embedded cover");
+            return CoverFiles::default();
+        }
+        let thumb = match thumb_bytes {
+            Some(data) if tokio::fs::write(&thumbnail, &data).await.is_ok() => Some(thumbnail),
+            _ => None,
+        };
+        return CoverFiles {
+            embedded: Some(embedded),
+            thumbnail: thumb,
+        };
+    } else {
+        let source = dir.join("cover_source");
+        if let Err(error) = tokio::fs::write(&source, &bytes).await {
+            debug!(%error, "could not write cover source");
+            return CoverFiles::default();
+        }
+        if convert_cover(ffmpeg, &source, &embedded, HQ_SCALE, "2")
             .await
             .is_err()
         {
             return CoverFiles::default();
         }
+        if file_size(&embedded).await > MAX_EMBEDDED_COVER_BYTES {
+            warn!("1000px cover is unusually large; re-encoding at lower quality");
+            if convert_cover(ffmpeg, &source, &embedded, HQ_SCALE, "4")
+                .await
+                .is_err()
+            {
+                return CoverFiles::default();
+            }
+        }
     }
 
-    let thumbnail = dir.join("cover_thumb.jpg");
     if convert_cover(ffmpeg, &embedded, &thumbnail, LQ_SCALE, "4")
         .await
         .is_err()
@@ -152,6 +203,79 @@ pub async fn prepare_cover(
         embedded: Some(embedded),
         thumbnail: Some(thumbnail),
     }
+}
+
+async fn resize_cover_in_rust(
+    bytes: Vec<u8>,
+    max_side: u32,
+    quality: u8,
+    budget: usize,
+    fallback_side: u32,
+    fallback_quality: u8,
+) -> Option<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&bytes).ok()?;
+        let first = encode_scaled_jpeg(&img, max_side, quality)?;
+        if first.len() <= budget {
+            return Some(first);
+        }
+        let second = encode_scaled_jpeg(&img, fallback_side, fallback_quality)?;
+        (second.len() <= budget).then_some(second)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn resize_hq_pair_in_rust(bytes: Vec<u8>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&bytes).ok()?;
+        let mut embedded = encode_scaled_jpeg(&img, 1000, 92)?;
+        if embedded.len() as u64 > MAX_EMBEDDED_COVER_BYTES {
+            embedded = encode_scaled_jpeg(&img, 1000, 82)?;
+            if embedded.len() as u64 > MAX_EMBEDDED_COVER_BYTES {
+                return None;
+            }
+        }
+        let thumb = encode_scaled_jpeg(&img, 320, 82)
+            .filter(|data| data.len() <= MAX_COVER_BYTES)
+            .or_else(|| {
+                encode_scaled_jpeg(&img, 240, 72).filter(|data| data.len() <= MAX_COVER_BYTES)
+            });
+        Some((embedded, thumb))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn encode_scaled_jpeg(img: &image::DynamicImage, max_side: u32, quality: u8) -> Option<Vec<u8>> {
+    let resized;
+    let src = if img.width() > max_side || img.height() > max_side {
+        resized = img.resize(max_side, max_side, image::imageops::FilterType::Triangle);
+        &resized
+    } else {
+        img
+    };
+    let owned_rgb;
+    let rgb = match src.as_rgb8() {
+        Some(rgb) => rgb,
+        None => {
+            owned_rgb = src.to_rgb8();
+            &owned_rgb
+        }
+    };
+    let mut out = Vec::with_capacity(32 * 1024);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    Some(out)
 }
 
 async fn download_cover(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
@@ -481,5 +605,26 @@ mod tests {
         assert!(embeddable_cover(MAX_EMBEDDED_COVER_BYTES as usize));
         assert!(!embeddable_cover(MAX_EMBEDDED_COVER_BYTES as usize + 1));
         assert!(!embeddable_cover(0));
+    }
+
+    #[tokio::test]
+    async fn resizes_hq_and_thumb_in_rust_without_ffmpeg() {
+        let mut png = Vec::new();
+        let img = image::RgbImage::from_fn(1400, 1400, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let (embedded, thumb) = resize_hq_pair_in_rust(png).await.expect("hq pair");
+        assert!(is_jpeg(&embedded));
+        assert!(embedded.len() as u64 <= MAX_EMBEDDED_COVER_BYTES);
+        assert_eq!(image_long_side(&embedded), Some(1000));
+
+        let thumb = thumb.expect("thumb");
+        assert!(is_jpeg(&thumb));
+        assert!(thumb.len() <= MAX_COVER_BYTES);
+        assert_eq!(image_long_side(&thumb), Some(320));
     }
 }

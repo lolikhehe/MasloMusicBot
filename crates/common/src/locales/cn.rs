@@ -12,9 +12,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "🎵 <b>音乐机器人</b>\n\n发送歌曲链接、专辑链接，或直接输入 <code>艺人 — 标题</code>。我会找到这首歌，并以带标签和封面的音频发送给你。\n\n你也可以在任意聊天中内联使用我：输入 <code>@this_bot song</code>。",
             )
         }
-        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with Last.fm connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source and tags\n/alb — find an album by name and download it\n/lastfm — connect Last.fm (empty inline query suggests the track you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile or /lastfmstats [period] — scrobble statistics (enable Last.fm stats in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of your most played items\n/genres [5..20] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
+        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
             Some(
-                "<b>使用说明</b>\n\n• 私聊：发送链接或 <code>艺人 — 标题</code>。\n• 内联：在任意聊天中输入 <code>@this_bot query</code>。连接 Last.fm 后，空查询会推荐你正在播放的歌曲。\n• 专辑和歌单会逐首下载并显示进度消息。使用 <code>/alb &lt;name&gt;</code> 可按标题查找专辑。\n• 重复的请求将从缓存中提供。\n\n<b>命令</b>\n/start — 关于本机器人\n/help — 本帮助\n/settings — 语言、音质（kbps 或 FLAC 无损）、来源和标签\n/alb — 按名称查找专辑并下载\n/lastfm — 连接 Last.fm（空的内联查询会推荐你正在播放的歌曲）\n/import [list] — 导入歌单；不带参数时，将下一条消息（文件或“艺人 – 标题”行）作为列表\n/profile 或 /lastfmstats [period] — 听歌记录统计（在 /settings 中启用 Last.fm 统计）\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — 你最常播放内容的 PNG 图表\n/genres [5..20] — 根据下载记录生成流派图表（在 /settings 中启用分析器）\n/lyrics [Artist — Title] — 从公开来源获取歌词（无参数：最近一首歌曲；或回复音频消息）\n/changelog — 显示更新日志\n/me — 你自己的计数和喜爱的流派\n/queue — 最近的下载任务\n/cancel &lt;id&gt; — 取消正在进行的下载\n/stop — 立即取消你所有正在进行的操作\n/convert auto|m4a|mp3|flac|opus — 输出格式；回复某首歌曲可仅转换该首\n/normalize on|off — ffmpeg 响度均衡处理\n/playlist &lt;name&gt; — 搜索公开歌单\n/fav — 你收藏的 ⭐ 歌曲（点歌曲下的 ☆ 即可收藏）\n/similar — 回复我的一首歌曲：最多 10 首相似歌曲\n/artist &lt;名字&gt; — 某位艺人的热门歌曲\n/cover — 回复我的一首歌曲：全尺寸专辑封面\n/albums — 你保存的专辑\n/recognize — 回复音频文件：通过声音识别\n/groupmode on|off — 管理员：允许本机器人在本群使用\n/history [period] — 你最近的收听历史\n/dynamics [period] — 流派随时间变化的图表\n/digest daily|weekly|off — 向你私聊发送个人摘要\n/digest quiet HH-HH|off — 以 UTC 表示的静默时段\n/digest status — 当前计划",
+                "<b>使用说明</b>\n\n• 私聊：发送链接或 <code>艺人 — 标题</code>。\n• 内联：在任意聊天中输入 <code>@this_bot query</code>。连接 ListenBrainz 后，空查询会推荐你正在播放的歌曲。\n• 专辑和歌单会逐首下载并显示进度消息。使用 <code>/alb &lt;name&gt;</code> 可按标题查找专辑。\n• 重复的请求将从缓存中提供。\n\n<b>命令</b>\n/start — 关于本机器人\n/help — 本帮助\n/settings — 语言、音质（kbps 或 FLAC 无损）、来源、标签、统计与自动删除\n/alb &lt;name&gt; — 搜索专辑、查看乐队/专辑简介并下载\n/lb [nick|off] — 连接 ListenBrainz（空的内联查询会推荐你正在播放的歌曲）\n/import [list] — 导入歌单；不带参数时，将下一条消息（文件或“艺人 – 标题”行）作为列表\n/profile [period] — 听歌统计与热门曲目（ListenBrainz 或本地记录；在 /settings 中启用）\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — 热门榜单 PNG 拼贴图（ListenBrainz 或本地记录）\n/genres [5..20] [period] — 根据下载记录生成流派图表（在 /settings 中启用分析器）\n/lyrics [Artist — Title] — 从公开来源获取歌词（无参数：最近一首歌曲；或回复音频消息）\n/changelog — 显示更新日志\n/me — 你自己的计数和喜爱的流派\n/queue — 最近的下载任务\n/cancel &lt;id&gt; — 取消正在进行的下载\n/stop — 立即取消你所有正在进行的操作\n/convert auto|m4a|mp3|flac|opus — 输出格式；回复某首歌曲可仅转换该首\n/normalize on|off — ffmpeg 响度均衡处理\n/playlist &lt;name&gt; — 搜索公开歌单\n/fav — 你收藏的 ⭐ 歌曲（点歌曲下的 ☆ 即可收藏）\n/similar — 回复我的一首歌曲：最多 10 首相似歌曲\n/artist &lt;名字&gt; — 某位艺人的热门歌曲\n/cover — 回复我的一首歌曲：全尺寸专辑封面\n/albums — 你保存的专辑\n/recognize — 回复音频文件：通过声音识别\n/groupmode on|off — 管理员：允许本机器人在本群使用\n/history [period] — 你最近的收听历史\n/dynamics [period] — 流派随时间变化的图表\n/digest daily|weekly|off — 向你私聊发送个人摘要\n/digest quiet HH-HH|off — 以 UTC 表示的静默时段\n/digest status — 当前计划",
             )
         }
         "{base}\n\n<b>Admin</b>\n/stats — counters\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;key or url&gt;\n/broadcast &lt;text&gt; — one-off notice to all known users" => {
@@ -125,10 +125,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Language" => Some("语言"),
         "Search source (inline)" => Some("搜索来源（内联）"),
         "Tags (album + genres)" => Some("标签（专辑 + 流派）"),
-        "Last.fm" => Some("Last.fm"),
-        "not connected (setup: /lastfm)" => Some("未连接（设置：/lastfm）"),
+        "ListenBrainz" => Some("ListenBrainz"),
+        "not connected (setup: /lb)" => Some("未连接（设置：/lb）"),
         "HQ cover (1000px)" => Some("HQ 封面（1000px）"),
-        "Last.fm stats" => Some("Last.fm 统计"),
+        "Stats + collages" => Some("统计 + 拼贴图"),
         "Genre analyzer" => Some("流派分析器"),
         "🏷 Tags: album + genre" => Some("🏷 标签：专辑 + 流派"),
         "🎛 Genre analyzer" => Some("🎛 流派分析器"),
@@ -143,25 +143,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Your genres" => Some("你的流派"),
         "{listens} listens · {genres} genres" => Some("{listens} 次播放 · {genres} 个流派"),
         "Usage: /genres [5..20] — number of bars." => Some("用法：/genres [5..20] — 柱子数量。"),
-        "📊 Last.fm stats + collages" => Some("📊 Last.fm 统计 + 拼贴图"),
-        "🎵 Last.fm is not configured on this bot yet." => Some("🎵 本机器人尚未配置 Last.fm。"),
-        "🎵 Last.fm connected as <b>{nick}</b>. In inline mode with an empty query the bot will now suggest what you're playing.\nDisconnect: /lastfm off" => {
+        "📊 Stats + collages" => Some("📊 统计 + 拼贴图"),
+        "🎵 ListenBrainz is temporarily unavailable." => Some("🎵 ListenBrainz 暂时不可用。"),
+        "🎵 ListenBrainz connected as <b>{nick}</b>. In inline mode with an empty query the bot will now suggest what you're playing.\nDisconnect: /lb off" => {
             Some(
-                "🎵 Last.fm 已连接为 <b>{nick}</b>。在内联模式下使用空查询，机器人现在会推荐你正在播放的歌曲。\n断开连接：/lastfm off",
+                "🎵 ListenBrainz 已连接为 <b>{nick}</b>。在内联模式下使用空查询，机器人现在会推荐你正在播放的歌曲。\n断开连接：/lb off",
             )
         }
-        "🎵 Last.fm: not connected.\nConnect: /lastfm &lt;your nickname&gt; — inline empty query will suggest what's playing now." => {
+        "🎵 ListenBrainz: not connected.\nConnect: /lb &lt;your nickname&gt; — inline empty query will suggest what's playing now." => {
             Some(
-                "🎵 Last.fm：未连接。\n连接：/lastfm &lt;你的昵称&gt; — 空的内联查询将推荐你正在播放的歌曲。",
+                "🎵 ListenBrainz：未连接。\n连接：/lb &lt;你的昵称&gt; — 空的内联查询将推荐你正在播放的歌曲。",
             )
         }
-        "🔌 Last.fm disconnected." => Some("🔌 Last.fm 已断开连接。"),
-        "⚠️ Last.fm says there is no such user. Check the nickname spelling at last.fm." => {
-            Some("⚠️ Last.fm 表示不存在该用户。请检查昵称在 last.fm 上的拼写。")
+        "🔌 ListenBrainz disconnected." => Some("🔌 ListenBrainz 已断开连接。"),
+        "⚠️ ListenBrainz says there is no such user. Check the nickname spelling at listenbrainz.org." => {
+            Some("⚠️ ListenBrainz 表示不存在该用户。请检查昵称在 listenbrainz.org 上的拼写。")
         }
-        "✅ Connected as <b>{nick}</b>, but no recent tracks yet. Make sure your player scrobbles to Last.fm and your profile is public." => {
+        "✅ Connected as <b>{nick}</b>, but no recent listens yet. Make sure your player submits to listenbrainz.org." => {
             Some(
-                "✅ 已连接为 <b>{nick}</b>，但暂无最近的歌曲。请确保你的播放器向 Last.fm 记录播放，且个人资料为公开。",
+                "✅ 已连接为 <b>{nick}</b>，但暂无最近的播放记录。请确保你的播放器向 listenbrainz.org 提交记录。",
             )
         }
         "✅ Connected as <b>{nick}</b>. Now playing: <b>{track}</b>. In inline mode, an empty query will propose it." => {
@@ -169,8 +169,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "✅ 已连接为 <b>{nick}</b>。正在播放：<b>{track}</b>。在内联模式下，空查询将推荐这首歌。",
             )
         }
-        "⚠️ Invalid Last.fm username (2–15 latin letters, digits, _ or -)." => {
-            Some("⚠️ Last.fm 用户名无效（2–15 个拉丁字母、数字、_ 或 -）。")
+        "⚠️ Invalid ListenBrainz username (1–64 latin letters, digits, _, - or .)." => {
+            Some("⚠️ ListenBrainz 用户名无效（1–64 个拉丁字母、数字、_、- 或 .）。")
         }
         "▶ Now playing: {track}" => Some("▶ 正在播放：{track}"),
         "FLAC (lossless)" => Some("FLAC（无损）"),
@@ -308,26 +308,26 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             Some("歌曲过多；每次最多导入 {max} 首。")
         }
         "Could not read that playlist file." => Some("无法读取该歌单文件。"),
-        "📊 Enable Last.fm stats in /settings first." => {
-            Some("📊 请先在 /settings 中启用 Last.fm 统计。")
+        "📊 Enable stats + collages in /settings first." => {
+            Some("📊 请先在 /settings 中启用统计 + 拼贴图。")
         }
-        "Connect your public Last.fm nickname with /lastfm <nick> first." => {
-            Some("请先使用 /lastfm <nick> 连接你的公开 Last.fm 昵称。")
+        "No listening data yet. Play tracks here or connect ListenBrainz via /lb <nick>." => {
+            Some("暂无播放数据。可先在这里播放几首歌，或通过 /lb <nick> 连接 ListenBrainz。")
         }
         "Usage: /profile [7d|1m|3m|6m|1y|all]" => Some("用法：/profile [7d|1m|3m|6m|1y|all]"),
         "Usage: /collage <tracks|albums|artists> [3x3..10x10] [7d|1m|3m|6m|1y|all]" => {
             Some("用法：/collage <tracks|albums|artists> [3x3..10x10] [7d|1m|3m|6m|1y|all]")
         }
-        "📊 <b>Last.fm: {name}</b>\nScrobbles (all time): <b>{playcount}</b>\nLibrary (all time): {tracks} tracks · {albums} albums · {artists} artists" => {
+        "📊 <b>{name}</b>\nListens (all time): <b>{playcount}</b>\nLibrary (all time): {tracks} tracks · {albums} albums · {artists} artists" => {
             Some(
-                "📊 <b>Last.fm：{name}</b>\n记录播放数（全部时间）：<b>{playcount}</b>\n音乐库（全部时间）：{tracks} 首歌曲 · {albums} 张专辑 · {artists} 位艺人",
+                "📊 <b>{name}</b>\n播放次数（全部时间）：<b>{playcount}</b>\n音乐库（全部时间）：{tracks} 首歌曲 · {albums} 张专辑 · {artists} 位艺人",
             )
         }
         "\nCountry: {country}" => Some("\n国家：{country}"),
         "\n\n<b>Top tracks ({period}):</b>" => Some("\n\n<b>热门歌曲（{period}）：</b>"),
         "🎨 Generating collage…" => Some("🎨 正在生成拼贴图…"),
-        "Could not build the collage (Last.fm returned no data)." => {
-            Some("无法生成拼贴图（Last.fm 未返回数据）。")
+        "Could not build the collage (no listening data found for this period)." => {
+            Some("无法生成拼贴图（该时间段没有播放数据）。")
         }
         "⏳ Downloading: {track}" => Some("⏳ 正在下载：{track}"),
         "<b>Listening history</b> · {period}\n\n" => Some("<b>收听历史</b> · {period}\n\n"),

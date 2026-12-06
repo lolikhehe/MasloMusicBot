@@ -3,9 +3,8 @@
 //! Active downloads live in `TMP_DIR/track-<uuid>` and remove themselves when
 //! their `TempDir` drops. Crashed runs leave those behind, so on a fixed
 //! interval we sweep any directory with that prefix far older than any live
-//! download could possibly be. yt-dlp (a PyInstaller onefile binary) also
-//! unpacks itself into `TMP_DIR/_MEIxxxx` on every run; killed or timed-out
-//! runs leave those behind too, so they are swept by the same rule.
+//! download could possibly be. Legacy `_MEIxxxx` directories from earlier
+//! PyInstaller runs are swept by the same rule.
 //! User files elsewhere in the directory are never touched.
 //! The same tick also prunes expired coordination rows and the old job ledger
 //! from Postgres; a failure there is logged and never stops the loop.
@@ -19,15 +18,20 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_AGE: Duration = Duration::from_secs(30 * 60);
 /// Finished jobs older than this are dropped from the ledger.
 const JOB_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// yt-dlp unpacks here; a live download keeps its dir younger than MAX_AGE.
+/// Owned by the download pipeline (or legacy PyInstaller temp dirs); a live download keeps its dir younger than MAX_AGE.
 const DIR_PREFIXES: &[&str] = &["track-", "_MEI", "recognize-"];
+const FILE_PREFIXES: &[&str] = &["collage-", "genres-", "dynamics-"];
 
 /// True when a temp entry has a prefix owned by the download pipeline and may
-/// be swept once old enough. Anything else (user files, caches, deno dir) is
-/// left alone.
+/// be swept once old enough. Anything else (user files, caches) is left alone.
 fn is_orphan_prefix(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
     DIR_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn is_orphan_file_prefix(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    FILE_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Spawn the janitor as a detached task; the process can stop at any time.
@@ -79,23 +83,32 @@ async fn sweep(tmp_dir: &Path) {
         }
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
         let name = entry.file_name();
-        if !is_orphan_prefix(&name) {
+        let is_dir_candidate = is_orphan_prefix(&name);
+        let is_file_candidate = !is_dir_candidate && is_orphan_file_prefix(&name);
+        if !is_dir_candidate && !is_file_candidate {
             continue;
         }
-        match entry.file_type().await {
-            Ok(kind) if kind.is_dir() => {}
-            _ => continue,
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified >= cutoff {
+            continue;
         }
-        match entry.metadata().await.and_then(|meta| meta.modified()) {
-            Ok(modified) if modified < cutoff => {
-                tracing::info!(path = %path.display(), "removing orphaned temp directory");
-                if let Err(error) = tokio::fs::remove_dir_all(&path).await {
-                    tracing::warn!(path = %path.display(), %error, "could not remove orphaned temp directory");
-                }
+        let path = entry.path();
+        if is_dir_candidate && meta.is_dir() {
+            tracing::info!(path = %path.display(), "removing orphaned temp directory");
+            if let Err(error) = tokio::fs::remove_dir_all(&path).await {
+                tracing::warn!(path = %path.display(), %error, "could not remove orphaned temp directory");
             }
-            _ => {}
+        } else if is_file_candidate && meta.is_file() {
+            tracing::info!(path = %path.display(), "removing orphaned temp file");
+            if let Err(error) = tokio::fs::remove_file(&path).await {
+                tracing::warn!(path = %path.display(), %error, "could not remove orphaned temp file");
+            }
         }
     }
 }

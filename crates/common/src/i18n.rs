@@ -18,25 +18,52 @@ fn template(lang: Lang, en: &'static str) -> &'static str {
     pick(lang, en, en)
 }
 
+fn render_named(tpl: &str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(tpl.len() + 32);
+    let mut rest = tpl;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let key = &after_open[..close];
+            if let Some((_, val)) = args.iter().find(|&&(k, _)| k == key) {
+                let _ = write!(out, "{val}");
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn render_positional(tpl: &str, args: &[&dyn std::fmt::Display]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(tpl.len() + 32);
+    let mut rest = tpl;
+    for val in args {
+        let Some(pos) = rest.find("{}") else {
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let _ = write!(out, "{val}");
+        rest = &rest[pos + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Like `format!`, but takes the translated template for `lang`. Accepts
 /// named args (`name = value`) and positional `{}` args.
 macro_rules! lformat {
     ($lang:expr, $tpl:literal $(, $key:ident = $val:expr)* $(,)?) => {{
-        let mut result = $crate::i18n::template($lang, $tpl).to_owned();
-        $(
-            result = result.replace(
-                concat!("{", stringify!($key), "}"),
-                &$val.to_string(),
-            );
-        )*
-        result
+        render_named(template($lang, $tpl), &[$((stringify!($key), &$val)),*])
     }};
     ($lang:expr, $tpl:literal, $($val:expr),+ $(,)?) => {{
-        let mut result = $crate::i18n::template($lang, $tpl).to_owned();
-        $(
-            result = result.replacen("{}", &$val.to_string(), 1);
-        )*
-        result
+        render_positional(template($lang, $tpl), &[$(&$val),+])
     }};
 }
 
@@ -64,8 +91,8 @@ pub fn start(lang: Lang) -> String {
 pub fn help(lang: Lang, is_admin: bool) -> String {
     let base = pick(
         lang,
-        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with Last.fm connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source and tags\n/alb — find an album by name and download it\n/lastfm — connect Last.fm (empty inline query suggests the track you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile or /lastfmstats [period] — scrobble statistics (enable Last.fm stats in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of your most played items\n/genres [5..20] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule",
-        "<b>Як користуватися</b>\n\n• Приватний чат: надішліть посилання або <code>Виконавець — Назва</code>.\n• Інлайн: <code>@this_bot запит</code> у будь-якому чаті. Порожній запит з підключеним Last.fm запропонує те, що грає зараз.\n• Альбоми та плейлисти завантажуються по одному треку з повідомленням про прогрес. Знайти альбом за назвою: <code>/alb &lt;назва&gt;</code>.\n• Повторні запити віддаються з кешу.\n\n<b>Команди</b>\n/start — про бота\n/help — ця довідка\n/settings — мова, якість (kbps або FLAC lossless), джерело і теги\n/alb — знайти альбом за назвою й завантажити\n/lastfm — підключити Last.fm (порожній inline-запит запропонує те, що грає зараз)\n/import [список] — імпорт плейлиста; без аргументу наступне повідомлення (файл або рядки «Виконавець – Назва») вважається списком\n/profile або /lastfmstats [період] — статистика скроблів (увімкни в /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [період] — PNG-колаж найбільш прослуханих\n/genres [5..20] — графік жанрів із твоїх завантажень (увімкни аналізатор у /settings)\n/lyrics [Виконавець — Назва] — текст пісні з публічних джерел (без аргументу: останній трек; або відповідь на аудіо)\n/changelog — показати список змін\n/me — твоя статистика та улюблені жанри\n/queue — останні завантаження\n/cancel &lt;id&gt; — скасувати активне завантаження\n/stop — зупинити всі твої активні дії одразу\n/convert auto|m4a|mp3|flac|opus — формат; відповідь на трек конвертує саме його\n/normalize on|off — вирівнювання гучності ffmpeg\n/playlist &lt;назва&gt; — пошук публічних плейлистів\n/fav — твої збережені ⭐ треки (тапни ☆ під треком, щоб зберегти)\n/similar — відповідь на мій трек: до 10 схожих треків\n/artist &lt;ім'я&gt; — топ треків виконавця\n/cover — відповідь на мій трек: обкладинка альбома у повному розмірі\n/albums — твої збережені альбоми\n/recognize — відповідь на аудіофайл: розпізнати за звучанням\n/groupmode on|off — адмін: дозволити бота в цій групі\n/history [період] — остання історія прослуховувань\n/dynamics [період] — графік динаміки жанрів за часом\n/digest daily|weekly|off — персональний дайджест у приватні повідомлення\n/digest quiet HH-HH|off — тихі години за UTC\n/digest status — поточний розклад дайджесту",
+        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule",
+        "<b>Як користуватися</b>\n\n• Приватний чат: надішліть посилання або <code>Виконавець — Назва</code>.\n• Інлайн: <code>@this_bot запит</code> у будь-якому чаті. Порожній запит з підключеним ListenBrainz запропонує те, що грає зараз.\n• Альбоми та плейлисти завантажуються по одному треку з повідомленням про прогрес. Знайти альбом за назвою: <code>/alb &lt;назва&gt;</code>.\n• Повторні запити віддаються з кешу.\n\n<b>Команди</b>\n/start — про бота\n/help — ця довідка\n/settings — мова, якість (kbps або FLAC lossless), джерело, теги, статистика й автовидалення\n/alb &lt;назва&gt; — знайти альбом, переглянути інфо про гурт/альбом і завантажити\n/lb [нік|off] — підключити ListenBrainz (порожній inline-запит запропонує те, що грає зараз)\n/import [список] — імпорт плейлиста; без аргументу наступне повідомлення (файл або рядки «Виконавець – Назва») вважається списком\n/profile [період] — статистика й топ-треки (ListenBrainz або локальна історія; увімкни в /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [період] — PNG-колаж топу (ListenBrainz або локальна історія)\n/genres [5..20] [період] — графік жанрів із твоїх завантажень (увімкни аналізатор у /settings)\n/lyrics [Виконавець — Назва] — текст пісні з публічних джерел (без аргументу: останній трек; або відповідь на аудіо)\n/changelog — показати список змін\n/me — твоя статистика та улюблені жанри\n/queue — останні завантаження\n/cancel &lt;id&gt; — скасувати активне завантаження\n/stop — зупинити всі твої активні дії одразу\n/convert auto|m4a|mp3|flac|opus — формат; відповідь на трек конвертує саме його\n/normalize on|off — вирівнювання гучності ffmpeg\n/playlist &lt;назва&gt; — пошук публічних плейлистів\n/fav — твої збережені ⭐ треки (тапни ☆ під треком, щоб зберегти)\n/similar — відповідь на мій трек: до 10 схожих треків\n/artist &lt;ім'я&gt; — топ треків виконавця\n/cover — відповідь на мій трек: обкладинка альбома у повному розмірі\n/albums — твої збережені альбоми\n/recognize — відповідь на аудіофайл: розпізнати за звучанням\n/groupmode on|off — адмін: дозволити бота в цій групі\n/history [період] — остання історія прослуховувань\n/dynamics [період] — графік динаміки жанрів за часом\n/digest daily|weekly|off — персональний дайджест у приватні повідомлення\n/digest quiet HH-HH|off — тихі години за UTC\n/digest status — поточний розклад дайджесту",
     );
     let base = format!(
         "{base}{}",
@@ -373,7 +400,7 @@ pub fn settings_title(
     let l = pick(lang, "Language", "Мова");
     let s = pick(lang, "Search source (inline)", "Джерело пошуку (inline)");
     let t = pick(lang, "Tags (album + genres)", "Теги (альбом + жанри)");
-    let f = pick(lang, "Last.fm", "Last.fm");
+    let f = pick(lang, "ListenBrainz", "ListenBrainz");
     let state = if tags_enabled {
         pick(lang, "on", "увімк.")
     } else {
@@ -381,8 +408,8 @@ pub fn settings_title(
     };
     let lf = lastfm_user.unwrap_or(pick(
         lang,
-        "not connected (setup: /lastfm)",
-        "не підключено (налаштування: /lastfm)",
+        "not connected (setup: /lb)",
+        "не підключено (налаштування: /lb)",
     ));
     let hq = if hq_cover {
         pick(lang, "on", "увімк.")
@@ -395,7 +422,7 @@ pub fn settings_title(
     } else {
         pick(lang, "off", "вимк.")
     };
-    let sl = pick(lang, "Last.fm stats", "Статистика Last.fm");
+    let sl = pick(lang, "Stats + collages", "Статистика + колажі");
     let ga_state = if genre_analysis {
         pick(lang, "on", "увімк.")
     } else {
@@ -595,43 +622,43 @@ pub fn genre_chart_usage(lang: Lang) -> &'static str {
 }
 
 pub fn lastfm_stats_label(lang: Lang) -> &'static str {
-    pick(
-        lang,
-        "📊 Last.fm stats + collages",
-        "📊 Статистика Last.fm + колажі",
-    )
+    pick(lang, "📊 Stats + collages", "📊 Статистика + колажі")
 }
 
 pub fn lastfm_disabled(lang: Lang) -> &'static str {
     pick(
         lang,
-        "🎵 Last.fm is not configured on this bot yet.",
-        "🎵 Last.fm на цьому боті не налаштовано.",
+        "🎵 ListenBrainz is temporarily unavailable.",
+        "🎵 ListenBrainz тимчасово недоступний.",
     )
 }
 
 pub fn lastfm_status(lang: Lang, user: Option<&str>) -> String {
     match user {
         Some(nick) => match lang {
-            Lang::En | Lang::Pl | Lang::De | Lang::Cn | Lang::Jp | Lang::Fr | Lang::Nl | Lang::Cz | Lang::Be => lformat!(lang, "🎵 Last.fm connected as <b>{nick}</b>. In inline mode with an empty query the bot will now suggest what you're playing.\nDisconnect: /lastfm off", nick = nick),
-            Lang::Uk => format!("🎵 Last.fm підключено як <b>{nick}</b>. Тепер в inline-режимі порожній запит запропонує те, що грає зараз.\nВідключити: /lastfm off"),
+            Lang::En | Lang::Pl | Lang::De | Lang::Cn | Lang::Jp | Lang::Fr | Lang::Nl | Lang::Cz | Lang::Be => lformat!(lang, "🎵 ListenBrainz connected as <b>{nick}</b>. In inline mode with an empty query the bot will now suggest what you're playing.\nDisconnect: /lb off", nick = nick),
+            Lang::Uk => format!("🎵 ListenBrainz підключено як <b>{nick}</b>. Тепер в inline-режимі порожній запит запропонує те, що грає зараз.\nВідключити: /lb off"),
         },
         None => match lang {
-            Lang::En | Lang::Pl | Lang::De | Lang::Cn | Lang::Jp | Lang::Fr | Lang::Nl | Lang::Cz | Lang::Be => template(lang, "🎵 Last.fm: not connected.\nConnect: /lastfm &lt;your nickname&gt; — inline empty query will suggest what's playing now.").to_string(),
-            Lang::Uk => "🎵 Last.fm: не підключено.\nПідключити: /lastfm &lt;ваш нікнейм&gt; — порожній inline-запит запропонує те, що грає зараз.".to_string(),
+            Lang::En | Lang::Pl | Lang::De | Lang::Cn | Lang::Jp | Lang::Fr | Lang::Nl | Lang::Cz | Lang::Be => template(lang, "🎵 ListenBrainz: not connected.\nConnect: /lb &lt;your nickname&gt; — inline empty query will suggest what's playing now.").to_string(),
+            Lang::Uk => "🎵 ListenBrainz: не підключено.\nПідключити: /lb &lt;ваш нікнейм&gt; — порожній inline-запит запропонує те, що грає зараз.".to_string(),
         },
     }
 }
 
 pub fn lastfm_disconnected(lang: Lang) -> &'static str {
-    pick(lang, "🔌 Last.fm disconnected.", "🔌 Last.fm відключено.")
+    pick(
+        lang,
+        "🔌 ListenBrainz disconnected.",
+        "🔌 ListenBrainz відключено.",
+    )
 }
 
 pub fn lastfm_not_found(lang: Lang) -> &'static str {
     pick(
         lang,
-        "⚠️ Last.fm says there is no such user. Check the nickname spelling at last.fm.",
-        "⚠️ Last.fm не знає такого користувача. Перевір написання нікнейму на last.fm.",
+        "⚠️ ListenBrainz says there is no such user. Check the nickname spelling at listenbrainz.org.",
+        "⚠️ ListenBrainz не знає такого користувача. Перевір написання нікнейму на listenbrainz.org.",
     )
 }
 
@@ -647,11 +674,11 @@ pub fn lastfm_no_activity(lang: Lang, nick: &str) -> String {
         | Lang::Cz
         | Lang::Be => lformat!(
             lang,
-            "✅ Connected as <b>{nick}</b>, but no recent tracks yet. Make sure your player scrobbles to Last.fm and your profile is public.",
+            "✅ Connected as <b>{nick}</b>, but no recent listens yet. Make sure your player submits to listenbrainz.org.",
             nick = nick
         ),
         Lang::Uk => format!(
-            "✅ Підключено як <b>{nick}</b>, але останніх треків ще немає. Переконайся, що плеєр скроблить на Last.fm, а профіль — публічний."
+            "✅ Підключено як <b>{nick}</b>, але останніх прослуховувань ще немає. Переконайся, що плеєр скроблить на listenbrainz.org."
         ),
     }
 }
@@ -681,8 +708,8 @@ pub fn lastfm_connected_track(lang: Lang, nick: &str, track: &str) -> String {
 pub fn lastfm_invalid(lang: Lang) -> &'static str {
     pick(
         lang,
-        "⚠️ Invalid Last.fm username (2–15 latin letters, digits, _ or -).",
-        "⚠️ Некоректний нікнейм Last.fm (2–15 латинських літер, цифр, _ або -).",
+        "⚠️ Invalid ListenBrainz username (1–64 latin letters, digits, _, - or .).",
+        "⚠️ Некоректний нікнейм ListenBrainz (1–64 латинських літер, цифр, _, - або .).",
     )
 }
 
@@ -1425,16 +1452,16 @@ pub fn import_unresolved(lang: Lang, n: u32) -> String {
 pub fn lastfm_stats_disabled(lang: Lang) -> &'static str {
     pick(
         lang,
-        "📊 Enable Last.fm stats in /settings first.",
-        "📊 Спочатку увімкни статистику Last.fm у /settings.",
+        "📊 Enable stats + collages in /settings first.",
+        "📊 Спочатку увімкни статистику + колажі у /settings.",
     )
 }
 
 pub fn lastfm_not_connected(lang: Lang) -> &'static str {
     pick(
         lang,
-        "Connect your public Last.fm nickname with /lastfm <nick> first.",
-        "Підключи публічний нік Last.fm через /lastfm <нік>.",
+        "No listening data yet. Play tracks here or connect ListenBrainz via /lb <nick>.",
+        "Поки немає даних прослуховувань. Завантаж кілька треків тут або підключи ListenBrainz через /lb <нік>.",
     )
 }
 
@@ -1479,7 +1506,7 @@ pub fn profile_summary(
         | Lang::Cz
         | Lang::Be => lformat!(
             lang,
-            "📊 <b>Last.fm: {name}</b>\nScrobbles (all time): <b>{playcount}</b>\nLibrary (all time): {tracks} tracks · {albums} albums · {artists} artists",
+            "📊 <b>{name}</b>\nListens (all time): <b>{playcount}</b>\nLibrary (all time): {tracks} tracks · {albums} albums · {artists} artists",
             name = name,
             playcount = playcount,
             tracks = tracks,
@@ -1487,7 +1514,7 @@ pub fn profile_summary(
             artists = artists
         ),
         Lang::Uk => format!(
-            "📊 <b>Last.fm: {name}</b>\nСкроблів (весь час): <b>{playcount}</b>\nБібліотека (весь час): {tracks} треків · {albums} альбомів · {artists} виконавців"
+            "📊 <b>{name}</b>\nПрослуховувань (весь час): <b>{playcount}</b>\nБібліотека (весь час): {tracks} треків · {albums} альбомів · {artists} виконавців"
         ),
     };
     if let Some(country) = country.filter(|value| !value.is_empty()) {
@@ -1535,8 +1562,8 @@ pub fn collage_generating(lang: Lang) -> &'static str {
 pub fn collage_failed(lang: Lang) -> &'static str {
     pick(
         lang,
-        "Could not build the collage (Last.fm returned no data).",
-        "Не вдалося створити колаж (Last.fm повернув порожні дані).",
+        "Could not build the collage (no listening data found for this period).",
+        "Не вдалося створити колаж (немає даних прослуховувань за цей період).",
     )
 }
 
@@ -1544,15 +1571,26 @@ pub fn collage_failed(lang: Lang) -> &'static str {
 /// track title and the artist (performer line), so the parenthesized line
 /// carries the album when known, plus genre hashtags and the signature.
 pub fn inline_caption(label: Option<&str>, hashtags: &[String], bot_username: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(64);
     if let Some(name) = label.map(str::trim).filter(|name| !name.is_empty()) {
-        lines.push(format!("({name})"));
+        out.push('(');
+        out.push_str(name);
+        out.push_str(")\n");
     }
     if !hashtags.is_empty() {
-        lines.push(hashtags.join(" "));
+        for (idx, tag) in hashtags.iter().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            out.push_str(tag);
+        }
+        out.push('\n');
     }
-    lines.push(format!("@{bot_username} | {DEV_CHANNEL_HANDLE}"));
-    lines.join("\n")
+    out.push('@');
+    out.push_str(bot_username);
+    out.push_str(" | ");
+    out.push_str(DEV_CHANNEL_HANDLE);
+    out
 }
 
 pub fn downloading_track(lang: Lang, track: &str) -> String {
@@ -2382,11 +2420,15 @@ mod tests {
 
     #[test]
     fn help_has_no_unescaped_angle_brackets() {
-        for lang in [Lang::En, Lang::Uk] {
+        for lang in Lang::ALL {
             let help = help(lang, true);
-            assert!(help.contains("&lt;tracks|albums|artists&gt;"));
-            assert!(!help.contains("<tracks"));
-            assert!(!help.contains("<nick>"));
+            assert!(help.contains("&lt;tracks|albums|artists&gt;"), "{lang:?}");
+            assert!(!help.contains("<tracks"), "{lang:?}");
+            assert!(!help.contains("<nick>"), "{lang:?}");
+            assert!(
+                help.encode_utf16().count() <= 4096,
+                "help too long for Telegram in {lang:?}"
+            );
         }
     }
 

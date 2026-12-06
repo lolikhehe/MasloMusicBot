@@ -58,13 +58,33 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - name: build bot image
-        run: docker build -t maslomusicbot:ci .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: maslomusicbot:ci
+          cache-from: type=gha,scope=bot
+          cache-to: type=gha,mode=max,scope=bot
 
       - name: build gateway image
-        run: docker build -f Dockerfile.gateway -t maslomusicbot-gateway:ci .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.gateway
+          push: false
+          tags: maslomusicbot-gateway:ci
+          cache-from: type=gha,scope=gateway
+          cache-to: type=gha,mode=max,scope=gateway
 
       - name: build load-test mock image
-        run: docker build -f load/Dockerfile.mock -t maslomusicbot-mock-api:ci .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: load/Dockerfile.mock
+          push: false
+          tags: maslomusicbot-mock-api:ci
+          cache-from: type=gha,scope=mock-api
+          cache-to: type=gha,mode=max,scope=mock-api
 
       - name: validate compose files
         run: |

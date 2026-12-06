@@ -18,7 +18,7 @@ use common::domain::{
 use common::error::{AppError, AppResult};
 use serde::de::DeserializeOwned;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, QueryBuilder};
+use sqlx::{Connection, PgPool};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -28,11 +28,10 @@ use tracing::warn;
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
-    /// Last time each user's `last_seen_at` was written. The message hot path
-    /// only reads the user row; this throttle keeps it from turning every
-    /// message into a write transaction. With several replicas this means at
-    /// most one write per user per interval per replica.
-    seen: Arc<Mutex<HashMap<i64, i64>>>,
+    /// `(last_seen_by_user, last_prune_ts)`. The message hot path only reads
+    /// the user row; this throttle keeps it from turning every message into a
+    /// write transaction.
+    seen: Arc<Mutex<(HashMap<i64, i64>, i64)>>,
 }
 
 /// `last_seen_at` is bookkeeping for the release broadcast and admin stats;
@@ -80,19 +79,59 @@ pub struct ClaimedJob {
     pub payload: serde_json::Value,
 }
 
+/// All-time local listen summary from `listens` + `tracks`, used when
+/// ListenBrainz is not connected.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalProfileSummary {
+    pub playcount: u64,
+    pub tracks: u64,
+    pub albums: u64,
+    pub artists: u64,
+}
+
+/// Target dimension for [`Db::local_top_items`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalTopKind {
+    Tracks,
+    Albums,
+    Artists,
+}
+
+/// One row of a local top-items chart from `listens` + `tracks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTopItem {
+    pub name: String,
+    pub secondary: Option<String>,
+    pub playcount: u64,
+    pub image_url: Option<String>,
+}
+
 impl Db {
     pub async fn connect(database_url: &str) -> AppResult<Self> {
+        let statement_cache = env_usize("DB_STATEMENT_CACHE", 64, 0, 512);
+        let max_connections = env_usize("DB_MAX_CONNECTIONS", 12, 2, 64) as u32;
         let options = PgConnectOptions::from_str(database_url)
             .map_err(|error| AppError::Config(format!("DATABASE_URL: {error}")))?
             // This database holds a cache of Telegram file ids and counters,
             // not billing data. Skipping the WAL flush per write removes a
             // multi-millisecond fsync from the cache-hit bookkeeping path;
             // losing the last few writes after a crash only costs a re-download.
-            .options([("synchronous_commit", "off")]);
+            .options([("synchronous_commit", "off")])
+            .statement_cache_capacity(statement_cache);
         let pool = PgPoolOptions::new()
-            .max_connections(32)
+            .max_connections(max_connections)
             .min_connections(1)
+            .idle_timeout(Duration::from_secs(120))
             .acquire_timeout(Duration::from_secs(5))
+            .test_before_acquire(false)
+            .before_acquire(|conn, meta| {
+                Box::pin(async move {
+                    if meta.idle_for > Duration::from_secs(30) {
+                        conn.ping().await?;
+                    }
+                    Ok(true)
+                })
+            })
             .connect_with(options)
             .await
             .map_err(db_err)?;
@@ -228,6 +267,26 @@ impl Db {
         Ok(())
     }
 
+    pub async fn delete_sent_messages_batch(&self, pairs: &[(i64, i32)]) -> AppResult<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let chat_ids: Vec<i64> = pairs.iter().map(|&(c, _)| c).collect();
+        let message_ids: Vec<i32> = pairs.iter().map(|&(_, m)| m).collect();
+        sqlx::query!(
+            "DELETE FROM sent_messages
+             WHERE (chat_id, message_id) IN (
+                 SELECT * FROM unnest($1::bigint[], $2::int[])
+             )",
+            &chat_ids,
+            &message_ids
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Janitor safety net: drop rows that were already due more than
     /// `older_than_secs` ago (e.g. the bot was down when they came due).
     pub async fn delete_stale_sent_messages(&self, older_than_secs: i64) -> AppResult<u64> {
@@ -261,7 +320,7 @@ impl Db {
     pub fn from_pool(pool: PgPool) -> Self {
         Self {
             pool,
-            seen: Arc::new(Mutex::new(HashMap::new())),
+            seen: Arc::new(Mutex::new((HashMap::new(), 0))),
         }
     }
 
@@ -485,10 +544,8 @@ impl Db {
     /// the three scans used to hit the same rows separately.
     pub async fn stats(&self) -> AppResult<Stats> {
         let row = sqlx::query!(
-            "SELECT
-                 (SELECT COUNT(*) FROM tracks) AS tracks,
-                 (SELECT COUNT(*) FROM users) AS users,
-                 (SELECT COALESCE(SUM(uses), 0)::BIGINT FROM tracks) AS sends"
+            "SELECT t.tracks, (SELECT COUNT(*) FROM users) AS users, t.sends
+             FROM (SELECT COUNT(*) AS tracks, COALESCE(SUM(uses), 0)::BIGINT AS sends FROM tracks) t"
         )
         .fetch_one(&self.pool)
         .await
@@ -606,21 +663,27 @@ impl Db {
     /// Write `last_seen_at` at most once per interval per user per replica.
     async fn touch_last_seen(&self, id: i64) {
         const WATERMARK: usize = 8_192;
+        const HARD_CAP: usize = 32_768;
+        const PRUNE_COOLDOWN_SECS: i64 = 60;
         let now = unix_now();
         {
-            let mut seen = self
+            let mut guard = self
                 .seen
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if seen.len() > WATERMARK {
+            let (ref mut seen, ref mut last_prune) = *guard;
+            if seen.len() > WATERMARK && now.saturating_sub(*last_prune) >= PRUNE_COOLDOWN_SECS {
                 seen.retain(|_, stamp| now.saturating_sub(*stamp) < LAST_SEEN_INTERVAL_SECS);
+                *last_prune = now;
             }
             if let Some(stamp) = seen.get(&id)
                 && now.saturating_sub(*stamp) < LAST_SEEN_INTERVAL_SECS
             {
                 return;
             }
-            seen.insert(id, now);
+            if seen.len() < HARD_CAP || seen.contains_key(&id) {
+                seen.insert(id, now);
+            }
         }
         if let Err(error) = sqlx::query!(
             "UPDATE users SET last_seen_at = $1 WHERE user_id = $2",
@@ -635,11 +698,11 @@ impl Db {
     }
 
     fn mark_seen(&self, id: i64, now: i64) {
-        let mut seen = self
+        let mut guard = self
             .seen
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        seen.insert(id, now);
+        guard.0.insert(id, now);
     }
 
     pub async fn set_language(&self, id: i64, lang: Lang) -> AppResult<()> {
@@ -1047,75 +1110,49 @@ impl Db {
         if genres.is_empty() {
             return Ok(false);
         }
-        let now = unix_now();
-        let mut transaction = self.pool.begin().await.map_err(db_err)?;
-        // `WHERE EXISTS` folds the toggle check into the insert; zero rows
-        // affected means "off" or "already counted".
-        let inserted = sqlx::query!(
-            "INSERT INTO user_genre_tracks (user_id, track_key, created_at)
-             SELECT $1, $2, $3
-             WHERE EXISTS (SELECT 1 FROM users WHERE user_id = $4 AND genre_analysis = 1)
-             ON CONFLICT DO NOTHING",
-            id,
-            track_key,
-            now,
-            id
-        )
-        .execute(&mut *transaction)
-        .await
-        .map_err(db_err)?;
-        if inserted.rows_affected() == 0 {
-            transaction.commit().await.map_err(db_err)?;
-            return Ok(false);
-        }
-
         // Genres may repeat within one track's tag list ("Rock", "rock");
         // count each distinct label once, keeping the first spelling.
-        let mut unique: Vec<&str> = Vec::with_capacity(genres.len());
+        let mut unique: Vec<String> = Vec::with_capacity(genres.len());
         for genre in genres {
             let genre = genre.trim();
             if genre.is_empty() || unique.iter().any(|seen| seen.eq_ignore_ascii_case(genre)) {
                 continue;
             }
-            unique.push(genre);
+            unique.push(genre.to_owned());
         }
-        if !unique.is_empty() {
-            // Timestamped events for period-filtered charts. Same transaction
-            // as the dedupe insert, so a replay never inflates either table.
-            let mut events =
-                QueryBuilder::new("INSERT INTO user_genre_events (user_id, genre, created_at) ");
-            events.push_values(&unique, |mut row, genre| {
-                row.push_bind(id).push_bind(*genre).push_bind(now);
-            });
-            events
-                .build()
-                .execute(&mut *transaction)
-                .await
-                .map_err(db_err)?;
-
-            // The only runtime-built statement: the row count depends on the
-            // number of tags the source returned.
-            let mut builder =
-                QueryBuilder::new("INSERT INTO user_genres (user_id, genre, listens, updated_at) ");
-            builder.push_values(unique, |mut row, genre| {
-                row.push_bind(id)
-                    .push_bind(genre)
-                    .push_bind(1_i64)
-                    .push_bind(now);
-            });
-            builder.push(
-                " ON CONFLICT(user_id, genre) DO UPDATE SET
-                      listens = user_genres.listens + 1,
-                      updated_at = excluded.updated_at",
-            );
-            builder
-                .build()
-                .execute(&mut *transaction)
-                .await
-                .map_err(db_err)?;
+        if unique.is_empty() {
+            return Ok(false);
         }
-        transaction.commit().await.map_err(db_err)?;
-        Ok(true)
+        let now = unix_now();
+        let recorded = sqlx::query_scalar!(
+            "WITH dedup AS (
+                 INSERT INTO user_genre_tracks (user_id, track_key, created_at)
+                 SELECT $1, $2, $3
+                 WHERE EXISTS (SELECT 1 FROM users WHERE user_id = $1 AND genre_analysis = 1)
+                 ON CONFLICT DO NOTHING
+                 RETURNING 1
+             ),
+             e AS (
+                 INSERT INTO user_genre_events (user_id, genre, created_at)
+                 SELECT $1, g, $3 FROM dedup, unnest($4::text[]) AS g
+             ),
+             t AS (
+                 INSERT INTO user_genres (user_id, genre, listens, updated_at)
+                 SELECT $1, g, 1, $3 FROM dedup, unnest($4::text[]) AS g
+                 ON CONFLICT (user_id, genre) DO UPDATE SET
+                     listens = user_genres.listens + 1,
+                     updated_at = excluded.updated_at
+             )
+             SELECT EXISTS (SELECT 1 FROM dedup)",
+            id,
+            track_key,
+            now,
+            &unique
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(recorded.unwrap_or(false))
     }
 
     /// Most-listened genres for one user, highest first.
@@ -1339,6 +1376,154 @@ impl Db {
         Ok(count.unwrap_or_default())
     }
 
+    /// All-time local listening totals from `listens` joined with cached `tracks`
+    /// metadata (for distinct album counts).
+    pub async fn local_profile_summary(&self, user_id: i64) -> AppResult<LocalProfileSummary> {
+        let row = sqlx::query!(
+            "SELECT
+                 COUNT(*)::BIGINT AS playcount,
+                 COUNT(DISTINCT l.track_key)::BIGINT AS tracks,
+                 COUNT(DISTINCT NULLIF(BTRIM(t.album), ''))::BIGINT AS albums,
+                 COUNT(DISTINCT NULLIF(BTRIM(l.performer), ''))::BIGINT AS artists
+             FROM listens l
+             LEFT JOIN (
+                 SELECT DISTINCT ON (track_key) track_key, album
+                 FROM tracks
+                 ORDER BY track_key, last_used_at DESC
+             ) t ON t.track_key = l.track_key
+             WHERE l.user_id = $1",
+            user_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(LocalProfileSummary {
+            playcount: row.playcount.unwrap_or_default().max(0) as u64,
+            tracks: row.tracks.unwrap_or_default().max(0) as u64,
+            albums: row.albums.unwrap_or_default().max(0) as u64,
+            artists: row.artists.unwrap_or_default().max(0) as u64,
+        })
+    }
+
+    /// Top tracks, albums, or artists from the user's local Postgres `listens`
+    /// history since `since` (unix seconds).
+    pub async fn local_top_items(
+        &self,
+        user_id: i64,
+        since: i64,
+        kind: LocalTopKind,
+        limit: i64,
+    ) -> AppResult<Vec<LocalTopItem>> {
+        let limit = limit.clamp(1, 100);
+        match kind {
+            LocalTopKind::Tracks => {
+                let rows = sqlx::query!(
+                    "SELECT
+                         l.title,
+                         NULLIF(BTRIM(COALESCE(l.performer, '')), '') AS performer,
+                         COUNT(*)::BIGINT AS playcount,
+                         MAX(NULLIF(BTRIM(t.thumbnail_url), '')) AS image_url
+                     FROM listens l
+                     LEFT JOIN (
+                         SELECT DISTINCT ON (track_key) track_key, thumbnail_url
+                         FROM tracks
+                         ORDER BY track_key, last_used_at DESC
+                     ) t ON t.track_key = l.track_key
+                     WHERE l.user_id = $1 AND l.created_at >= $2
+                     GROUP BY l.title, NULLIF(BTRIM(COALESCE(l.performer, '')), '')
+                     ORDER BY playcount DESC, l.title ASC
+                     LIMIT $3",
+                    user_id,
+                    since,
+                    limit
+                )
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| LocalTopItem {
+                        name: row.title,
+                        secondary: row.performer,
+                        playcount: row.playcount.unwrap_or_default().max(0) as u64,
+                        image_url: row.image_url,
+                    })
+                    .collect())
+            }
+            LocalTopKind::Albums => {
+                let rows = sqlx::query!(
+                    "SELECT
+                         BTRIM(t.album) AS name,
+                         MAX(NULLIF(BTRIM(l.performer), '')) AS artist,
+                         COUNT(*)::BIGINT AS playcount,
+                         MAX(NULLIF(BTRIM(t.thumbnail_url), '')) AS image_url
+                     FROM listens l
+                     INNER JOIN (
+                         SELECT DISTINCT ON (track_key) track_key, album, thumbnail_url
+                         FROM tracks
+                         WHERE album IS NOT NULL AND BTRIM(album) <> ''
+                         ORDER BY track_key, last_used_at DESC
+                     ) t ON t.track_key = l.track_key
+                     WHERE l.user_id = $1 AND l.created_at >= $2
+                     GROUP BY BTRIM(t.album)
+                     ORDER BY playcount DESC, BTRIM(t.album) ASC
+                     LIMIT $3",
+                    user_id,
+                    since,
+                    limit
+                )
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        let name = row.name?;
+                        Some(LocalTopItem {
+                            name,
+                            secondary: row.artist,
+                            playcount: row.playcount.unwrap_or_default().max(0) as u64,
+                            image_url: row.image_url,
+                        })
+                    })
+                    .collect())
+            }
+            LocalTopKind::Artists => {
+                let rows = sqlx::query!(
+                    "SELECT
+                         BTRIM(l.performer) AS name,
+                         COUNT(*)::BIGINT AS playcount
+                     FROM listens l
+                     WHERE l.user_id = $1
+                       AND l.created_at >= $2
+                       AND l.performer IS NOT NULL
+                       AND BTRIM(l.performer) <> ''
+                     GROUP BY BTRIM(l.performer)
+                     ORDER BY playcount DESC, BTRIM(l.performer) ASC
+                     LIMIT $3",
+                    user_id,
+                    since,
+                    limit
+                )
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        let name = row.name?;
+                        Some(LocalTopItem {
+                            name,
+                            secondary: None,
+                            playcount: row.playcount.unwrap_or_default().max(0) as u64,
+                            image_url: None,
+                        })
+                    })
+                    .collect())
+            }
+        }
+    }
+
     /// Genre listens grouped into fixed unix-second buckets. The chart layer
     /// turns this sparse list into a dense matrix for the selected window.
     pub async fn genre_dynamics(
@@ -1524,34 +1709,43 @@ impl Db {
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        let genre_rows = sqlx::query!(
-            "SELECT g.genre, COUNT(*) AS listens
-             FROM listens l CROSS JOIN LATERAL jsonb_array_elements_text(l.genres) AS g(genre)
-             WHERE l.user_id = $1 AND l.created_at >= $2
-             GROUP BY g.genre
-             ORDER BY listens DESC, g.genre ASC
-             LIMIT 5",
-            user_id,
-            since
+        let listens = counts.listens.unwrap_or_default();
+        let tracks = counts.tracks.unwrap_or_default();
+        if listens == 0 {
+            return Ok(DigestSummary {
+                listens: 0,
+                tracks: 0,
+                genres: Vec::new(),
+                top_tracks: Vec::new(),
+            });
+        }
+        let (genre_rows, track_rows) = tokio::try_join!(
+            sqlx::query!(
+                "SELECT g.genre, COUNT(*) AS listens
+                 FROM listens l CROSS JOIN LATERAL jsonb_array_elements_text(l.genres) AS g(genre)
+                 WHERE l.user_id = $1 AND l.created_at >= $2
+                 GROUP BY g.genre
+                 ORDER BY listens DESC, g.genre ASC
+                 LIMIT 5",
+                user_id,
+                since
+            )
+            .fetch_all(&self.pool),
+            sqlx::query!(
+                "SELECT title, performer, COUNT(*) AS listens
+                 FROM listens WHERE user_id = $1 AND created_at >= $2
+                 GROUP BY title, performer
+                 ORDER BY listens DESC, title ASC
+                 LIMIT 5",
+                user_id,
+                since
+            )
+            .fetch_all(&self.pool),
         )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        let track_rows = sqlx::query!(
-            "SELECT title, performer, COUNT(*) AS listens
-             FROM listens WHERE user_id = $1 AND created_at >= $2
-             GROUP BY title, performer
-             ORDER BY listens DESC, title ASC
-             LIMIT 5",
-            user_id,
-            since
-        )
-        .fetch_all(&self.pool)
-        .await
         .map_err(db_err)?;
         Ok(DigestSummary {
-            listens: counts.listens.unwrap_or_default(),
-            tracks: counts.tracks.unwrap_or_default(),
+            listens,
+            tracks,
             genres: genre_rows
                 .into_iter()
                 .map(|row| {
@@ -1641,7 +1835,7 @@ impl Db {
         kind: &str,
     ) -> AppResult<Option<T>> {
         let row = sqlx::query!(
-            "SELECT payload, expires_at FROM selections WHERE id = $1 AND kind = $2",
+            r#"SELECT payload::text AS "payload!", expires_at FROM selections WHERE id = $1 AND kind = $2"#,
             id,
             kind
         )
@@ -1657,7 +1851,7 @@ impl Db {
                 .await;
             return Ok(None);
         }
-        match serde_json::from_value(row.payload) {
+        match serde_json::from_str(&row.payload) {
             Ok(value) => Ok(Some(value)),
             Err(error) => {
                 // A legacy payload the current type cannot decode is useless to
@@ -1700,18 +1894,17 @@ impl Db {
     /// closing the window where two replicas could both act on a one-shot
     /// callback (or a duplicate delivery could be replayed).
     pub async fn consume_selection(&self, id: &str, kind: &str) -> AppResult<Option<String>> {
-        Ok(sqlx::query_scalar!(
-            "DELETE FROM selections
-             WHERE id = $1 AND kind = $2 AND expires_at >= $3
-             RETURNING payload",
+        sqlx::query_scalar!(
+            r#"DELETE FROM selections
+               WHERE id = $1 AND kind = $2 AND expires_at >= $3
+               RETURNING payload::text AS "payload!""#,
             id,
             kind,
             unix_now()
         )
         .fetch_optional(&self.pool)
         .await
-        .map_err(db_err)?
-        .map(|payload| payload.to_string()))
+        .map_err(db_err)
     }
 
     // ---- Persistent download jobs ----------------------------------------
@@ -1728,29 +1921,28 @@ impl Db {
         payload: serde_json::Value,
     ) -> AppResult<bool> {
         let now = unix_now();
-        let inserted = sqlx::query!(
-            "INSERT INTO download_jobs
-                (id, user_id, kind, status, payload, created_at, updated_at)
-             VALUES ($1, $2, $3, 'queued', $4, $5, $5)
-             ON CONFLICT DO NOTHING",
+        let inserted = sqlx::query_scalar!(
+            "WITH ins AS (
+                 INSERT INTO download_jobs
+                     (id, user_id, kind, status, payload, created_at, updated_at)
+                 VALUES ($1, $2, $3, 'queued', $4, $5, $5)
+                 ON CONFLICT DO NOTHING
+                 RETURNING id
+             ),
+             n AS MATERIALIZED (
+                 SELECT pg_notify('new_job', id) FROM ins
+             )
+             SELECT EXISTS (SELECT 1 FROM n)",
             id,
             user_id,
             kind,
             payload,
             now
         )
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        if inserted.rows_affected() == 0 {
-            return Ok(false);
-        }
-        sqlx::query("SELECT pg_notify('new_job', $1)")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(true)
+        Ok(inserted.unwrap_or(false))
     }
 
     /// Claim the oldest queued job. The subquery locks the row with
@@ -2270,29 +2462,47 @@ impl Db {
             .unwrap_or_default())
     }
 
-    pub async fn episode_guids(&self, feed_id: i64) -> AppResult<Vec<String>> {
-        sqlx::query_scalar!("SELECT guid FROM feed_episodes WHERE feed_id = $1", feed_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)
+    pub async fn episode_guids(
+        &self,
+        feed_id: i64,
+        candidate_guids: &[String],
+    ) -> AppResult<Vec<String>> {
+        if candidate_guids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_scalar!(
+            "SELECT guid FROM feed_episodes WHERE feed_id = $1 AND guid = ANY($2)",
+            feed_id,
+            candidate_guids
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)
     }
 
     pub async fn insert_episodes(&self, feed_id: i64, eps: &[FeedEpisode]) -> AppResult<()> {
-        for ep in eps {
-            sqlx::query!(
-                "INSERT INTO feed_episodes (feed_id, guid, title, url, published_at)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (feed_id, guid) DO NOTHING",
-                feed_id,
-                ep.guid.as_str(),
-                ep.title.as_str(),
-                ep.url.as_str(),
-                ep.published_at
-            )
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+        if eps.is_empty() {
+            return Ok(());
         }
+        let guids: Vec<String> = eps.iter().map(|ep| ep.guid.clone()).collect();
+        let titles: Vec<String> = eps.iter().map(|ep| ep.title.clone()).collect();
+        let urls: Vec<String> = eps.iter().map(|ep| ep.url.clone()).collect();
+        let published: Vec<Option<i64>> = eps.iter().map(|ep| ep.published_at).collect();
+        sqlx::query!(
+            "INSERT INTO feed_episodes (feed_id, guid, title, url, published_at)
+             SELECT $1, r.guid, r.title, r.url, r.published_at
+             FROM unnest($2::text[], $3::text[], $4::text[], $5::bigint[])
+                  AS r(guid, title, url, published_at)
+             ON CONFLICT (feed_id, guid) DO NOTHING",
+            feed_id,
+            &guids,
+            &titles,
+            &urls,
+            &published as &[Option<i64>]
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
         Ok(())
     }
 
@@ -2326,6 +2536,13 @@ fn unix_now() -> i64 {
 
 fn db_err(error: sqlx::Error) -> AppError {
     AppError::Other(error.into())
+}
+
+fn env_usize(key: &str, default: usize, min: usize, max: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map_or(default, |val| val.clamp(min, max))
 }
 
 #[cfg(test)]
@@ -2531,7 +2748,7 @@ mod tests {
             .execute(&db.pool)
             .await
             .expect("reset");
-        db.seen.lock().expect("seen").remove(&5);
+        db.seen.lock().expect("seen").0.remove(&5);
         db.ensure_user(5, Lang::En).await.expect("touch");
         assert!(last_seen(&db, 5).await > 0);
 
@@ -2978,6 +3195,102 @@ mod tests {
         assert_eq!(summary.listens, 2);
         assert_eq!(summary.tracks, 2);
         assert_eq!(summary.genres.len(), 2);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn local_profile_and_top_items_aggregate_listens(pool: PgPool) {
+        let db = db(pool).await;
+        db.ensure_user(55, Lang::En).await.expect("user");
+        let meta_a = TrackMeta {
+            title: "Song A".into(),
+            performer: Some("Artist 1".into()),
+            album: Some("Album X".into()),
+            thumbnail_url: Some("https://img.example/a.jpg".into()),
+            ..Default::default()
+        };
+        let meta_b = TrackMeta {
+            title: "Song B".into(),
+            performer: Some("Artist 2".into()),
+            album: None,
+            thumbnail_url: None,
+            ..Default::default()
+        };
+        let track_a = CachedTrack {
+            key: TrackKey::new("yt:a"),
+            file_id: "file-a".into(),
+            file_unique_id: "uniq-a".into(),
+            source_url: None,
+            provider: Provider::YouTube,
+            meta: meta_a,
+            chat_id: None,
+            message_id: None,
+        };
+        let track_b = CachedTrack {
+            key: TrackKey::new("yt:b"),
+            file_id: "file-b".into(),
+            file_unique_id: "uniq-b".into(),
+            source_url: None,
+            provider: Provider::YouTube,
+            meta: meta_b,
+            chat_id: None,
+            message_id: None,
+        };
+        db.put_track(&track_a, 192, None, None, None)
+            .await
+            .expect("put a");
+        db.put_track(&track_b, 192, None, None, None)
+            .await
+            .expect("put b");
+
+        let now = unix_now();
+        db.record_listen(55, "yt:a", "Song A", Some("Artist 1"), &[])
+            .await
+            .expect("l1");
+        db.record_listen(55, "yt:a", "Song A", Some("Artist 1"), &[])
+            .await
+            .expect("l2");
+        db.record_listen(55, "yt:b", "Song B", Some("Artist 2"), &[])
+            .await
+            .expect("l3");
+
+        let profile = db.local_profile_summary(55).await.expect("local profile");
+        assert_eq!(
+            profile,
+            LocalProfileSummary {
+                playcount: 3,
+                tracks: 2,
+                albums: 1,
+                artists: 2,
+            }
+        );
+
+        let top_tracks = db
+            .local_top_items(55, now - 60, LocalTopKind::Tracks, 5)
+            .await
+            .expect("top tracks");
+        assert_eq!(top_tracks.len(), 2);
+        assert_eq!(top_tracks[0].name, "Song A");
+        assert_eq!(top_tracks[0].playcount, 2);
+        assert_eq!(
+            top_tracks[0].image_url.as_deref(),
+            Some("https://img.example/a.jpg")
+        );
+
+        let top_albums = db
+            .local_top_items(55, now - 60, LocalTopKind::Albums, 5)
+            .await
+            .expect("top albums");
+        assert_eq!(top_albums.len(), 1);
+        assert_eq!(top_albums[0].name, "Album X");
+        assert_eq!(top_albums[0].playcount, 2);
+
+        let top_artists = db
+            .local_top_items(55, now - 60, LocalTopKind::Artists, 5)
+            .await
+            .expect("top artists");
+        assert_eq!(top_artists.len(), 2);
+        assert_eq!(top_artists[0].name, "Artist 1");
+        assert_eq!(top_artists[0].playcount, 2);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -3833,7 +4146,10 @@ mod tests {
         db.insert_episodes(feed, &eps)
             .await
             .expect("duplicate episodes");
-        let guids = db.episode_guids(feed).await.expect("guids");
+        let guids = db
+            .episode_guids(feed, &["g1".to_owned(), "g2".to_owned()])
+            .await
+            .expect("guids");
         assert_eq!(guids.len(), 2, "episodes dedup on (feed_id, guid)");
 
         assert!(db.subscribe(41, 100, feed).await.expect("sub 41/100"));
@@ -3899,7 +4215,12 @@ mod tests {
             .execute(&db.pool)
             .await
             .expect("cascade feed delete");
-        assert!(db.episode_guids(kept).await.expect("episodes").is_empty());
+        assert!(
+            db.episode_guids(kept, &["g".to_owned()])
+                .await
+                .expect("episodes")
+                .is_empty()
+        );
         assert_eq!(db.count_user_feeds(7).await.expect("subs"), 0);
     }
 

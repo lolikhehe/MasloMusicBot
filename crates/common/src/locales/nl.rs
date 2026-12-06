@@ -12,9 +12,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "🎵 <b>Music Bot</b>\n\nStuur een link naar een nummer, een albumlink of gewoon <code>Artiest — Titel</code>. Ik zoek het nummer en stuur het als audio met tags en hoesafbeelding.\n\nJe kunt me ook inline gebruiken: typ <code>@this_bot liedje</code> in elke chat.",
             )
         }
-        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with Last.fm connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source and tags\n/alb — find an album by name and download it\n/lastfm — connect Last.fm (empty inline query suggests the track you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile or /lastfmstats [period] — scrobble statistics (enable Last.fm stats in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of your most played items\n/genres [5..20] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
+        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
             Some(
-                "<b>Hoe te gebruiken</b>\n\n• Privéchat: stuur een link of <code>Artiest — Titel</code>.\n• Inline: <code>@this_bot zoekterm</code> in elke chat. Een lege zoekterm met een verbonden Last.fm stelt voor wat je nu speelt.\n• Albums en afspeellijsten worden één nummer tegelijk gedownload met een voortgangsbericht. Gebruik <code>/alb &lt;naam&gt;</code> om een album op titel te vinden.\n• Herhaalde verzoeken komen uit de cache.\n\n<b>Commando's</b>\n/start — over de bot\n/help — deze help\n/settings — taal, kwaliteit (kbps of FLAC lossless), bron en tags\n/alb — zoek een album op naam en download het\n/lastfm — verbind Last.fm (lege inline-zoekterm stelt het nummer voor dat je speelt)\n/import [lijst] — importeer een afspeellijst; zonder argument wordt het volgende bericht (bestand of regels Artiest – Titel) gebruikt\n/profile of /lastfmstats [periode] — scrobble-statistieken (schakel Last.fm-stats in via /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [periode] — PNG-grafiek van je meest gespeelde items\n/genres [5..20] — genresgrafiek van je downloads (schakel de analyser in via /settings)\n/lyrics [Artiest — Titel] — songteksten uit publieke bronnen (geen argument: laatste nummer; of antwoord op een audio)\n/changelog — toon de releasenotes\n/me — je eigen tellers en favoriete genres\n/queue — recente downloadopdrachten\n/cancel &lt;id&gt; — annuleer een actieve download\n/stop — annuleer al je actieve acties in één keer\n/convert auto|m4a|mp3|flac|opus — uitvoerformaat; antwoord op een nummer om alleen dat te converteren\n/normalize on|off — ffmpeg loudnorm-bewerking\n/playlist &lt;naam&gt; — zoek publieke afspeellijsten\n/fav — je opgeslagen ⭐ nummers (tik op ☆ onder een nummer om het op te slaan)\n/similar — antwoord op een van mijn nummers: maximaal 10 vergelijkbare nummers\n/artist &lt;naam&gt; — topnummers van een artiest\n/cover — antwoord op een van mijn nummers: albumhoes in volledige grootte\n/albums — je opgeslagen albums\n/recognize — antwoord op een audiobestand: herken op geluid\n/groupmode on|off — admin: sta de bot toe in deze groep\n/history [periode] — je recente luistergeschiedenis\n/dynamics [periode] — grafiek van het genreverloop in de tijd\n/digest daily|weekly|off — persoonlijk digest naar je privéchat\n/digest quiet HH-HH|off — stille uren in UTC\n/digest status — huidig schema",
+                "<b>Hoe te gebruiken</b>\n\n• Privéchat: stuur een link of <code>Artiest — Titel</code>.\n• Inline: <code>@this_bot zoekterm</code> in elke chat. Een lege zoekterm met een verbonden ListenBrainz stelt voor wat je nu speelt.\n• Albums en afspeellijsten worden één nummer tegelijk gedownload met een voortgangsbericht. Gebruik <code>/alb &lt;naam&gt;</code> om een album op titel te vinden.\n• Herhaalde verzoeken komen uit de cache.\n\n<b>Commando's</b>\n/start — over de bot\n/help — deze help\n/settings — taal, kwaliteit (kbps of FLAC lossless), bron, tags, statistieken en auto-verwijderen\n/alb &lt;naam&gt; — zoek een album, bekijk band-/albuminfo en download het\n/lb [nick|off] — verbind ListenBrainz (lege inline-zoekterm stelt het nummer voor dat je speelt)\n/import [lijst] — importeer een afspeellijst; zonder argument wordt het volgende bericht (bestand of regels Artiest – Titel) gebruikt\n/profile [periode] — luisterstatistieken en topnummers (ListenBrainz of lokale geschiedenis; inschakelen via /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [periode] — PNG-collage van topitems (ListenBrainz of lokale geschiedenis)\n/genres [5..20] [periode] — genresgrafiek van je downloads (schakel de analyser in via /settings)\n/lyrics [Artiest — Titel] — songteksten uit publieke bronnen (geen argument: laatste nummer; of antwoord op een audio)\n/changelog — toon de releasenotes\n/me — je eigen tellers en favoriete genres\n/queue — recente downloadopdrachten\n/cancel &lt;id&gt; — annuleer een actieve download\n/stop — annuleer al je actieve acties in één keer\n/convert auto|m4a|mp3|flac|opus — uitvoerformaat; antwoord op een nummer om alleen dat te converteren\n/normalize on|off — ffmpeg loudnorm-bewerking\n/playlist &lt;naam&gt; — zoek publieke afspeellijsten\n/fav — je opgeslagen ⭐ nummers (tik op ☆ onder een nummer om het op te slaan)\n/similar — antwoord op een van mijn nummers: maximaal 10 vergelijkbare nummers\n/artist &lt;naam&gt; — topnummers van een artiest\n/cover — antwoord op een van mijn nummers: albumhoes in volledige grootte\n/albums — je opgeslagen albums\n/recognize — antwoord op een audiobestand: herken op geluid\n/groupmode on|off — admin: sta de bot toe in deze groep\n/history [periode] — je recente luistergeschiedenis\n/dynamics [periode] — grafiek van het genreverloop in de tijd\n/digest daily|weekly|off — persoonlijk digest naar je privéchat\n/digest quiet HH-HH|off — stille uren in UTC\n/digest status — huidig schema",
             )
         }
         "{base}\n\n<b>Admin</b>\n/stats — counters\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;key or url&gt;\n/broadcast &lt;text&gt; — one-off notice to all known users" => {
@@ -131,10 +131,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Language" => Some("Taal"),
         "Search source (inline)" => Some("Zoekbron (inline)"),
         "Tags (album + genres)" => Some("Tags (album + genres)"),
-        "Last.fm" => Some("Last.fm"),
-        "not connected (setup: /lastfm)" => Some("niet verbonden (instellen: /lastfm)"),
+        "ListenBrainz" => Some("ListenBrainz"),
+        "not connected (setup: /lb)" => Some("niet verbonden (instellen: /lb)"),
         "HQ cover (1000px)" => Some("HQ-hoes (1000px)"),
-        "Last.fm stats" => Some("Last.fm-statistieken"),
+        "Stats + collages" => Some("Statistieken + collages"),
         "Genre analyzer" => Some("Genre-analyser"),
         "🏷 Tags: album + genre" => Some("🏷 Tags: album + genre"),
         "🎛 Genre analyzer" => Some("🎛 Genre-analyser"),
@@ -153,29 +153,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Usage: /genres [5..20] — number of bars." => {
             Some("Gebruik: /genres [5..20] — aantal balken.")
         }
-        "📊 Last.fm stats + collages" => Some("📊 Last.fm-statistieken + collages"),
-        "🎵 Last.fm is not configured on this bot yet." => {
-            Some("🎵 Last.fm is op deze bot nog niet ingesteld.")
+        "📊 Stats + collages" => Some("📊 Statistieken + collages"),
+        "🎵 ListenBrainz is temporarily unavailable." => {
+            Some("🎵 ListenBrainz is tijdelijk niet beschikbaar.")
         }
-        "🎵 Last.fm connected as <b>{nick}</b>. In inline mode with an empty query the bot will now suggest what you're playing.\nDisconnect: /lastfm off" => {
+        "🎵 ListenBrainz connected as <b>{nick}</b>. In inline mode with an empty query the bot will now suggest what you're playing.\nDisconnect: /lb off" => {
             Some(
-                "🎵 Last.fm verbonden als <b>{nick}</b>. In de inline-modus stelt de bot bij een lege zoekterm nu voor wat je speelt.\nOntkoppelen: /lastfm off",
+                "🎵 ListenBrainz verbonden als <b>{nick}</b>. In de inline-modus stelt de bot bij een lege zoekterm nu voor wat je speelt.\nOntkoppelen: /lb off",
             )
         }
-        "🎵 Last.fm: not connected.\nConnect: /lastfm &lt;your nickname&gt; — inline empty query will suggest what's playing now." => {
+        "🎵 ListenBrainz: not connected.\nConnect: /lb &lt;your nickname&gt; — inline empty query will suggest what's playing now." => {
             Some(
-                "🎵 Last.fm: niet verbonden.\nVerbinden: /lastfm &lt;jouw nickname&gt; — een lege inline-zoekterm stelt voor wat er nu speelt.",
+                "🎵 ListenBrainz: niet verbonden.\nVerbinden: /lb &lt;jouw nickname&gt; — een lege inline-zoekterm stelt voor wat er nu speelt.",
             )
         }
-        "🔌 Last.fm disconnected." => Some("🔌 Last.fm ontkoppeld."),
-        "⚠️ Last.fm says there is no such user. Check the nickname spelling at last.fm." => {
+        "🔌 ListenBrainz disconnected." => Some("🔌 ListenBrainz ontkoppeld."),
+        "⚠️ ListenBrainz says there is no such user. Check the nickname spelling at listenbrainz.org." => {
             Some(
-                "⚠️ Last.fm kent deze gebruiker niet. Controleer de spelling van je nickname op last.fm.",
+                "⚠️ ListenBrainz kent deze gebruiker niet. Controleer de spelling van je nickname op listenbrainz.org.",
             )
         }
-        "✅ Connected as <b>{nick}</b>, but no recent tracks yet. Make sure your player scrobbles to Last.fm and your profile is public." => {
+        "✅ Connected as <b>{nick}</b>, but no recent listens yet. Make sure your player submits to listenbrainz.org." => {
             Some(
-                "✅ Verbonden als <b>{nick}</b>, maar er zijn nog geen recente nummers. Zorg dat je speler naar Last.fm scrobbelt en dat je profiel openbaar is.",
+                "✅ Verbonden als <b>{nick}</b>, maar er zijn nog geen recente luistergegevens. Zorg dat je speler naar listenbrainz.org verstuurt.",
             )
         }
         "✅ Connected as <b>{nick}</b>. Now playing: <b>{track}</b>. In inline mode, an empty query will propose it." => {
@@ -183,9 +183,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "✅ Verbonden als <b>{nick}</b>. Nu speelt: <b>{track}</b>. In de inline-modus wordt het bij een lege zoekterm voorgesteld.",
             )
         }
-        "⚠️ Invalid Last.fm username (2–15 latin letters, digits, _ or -)." => {
-            Some("⚠️ Ongeldige Last.fm-gebruikersnaam (2–15 Latijnse letters, cijfers, _ of -).")
-        }
+        "⚠️ Invalid ListenBrainz username (1–64 latin letters, digits, _, - or .)." => Some(
+            "⚠️ Ongeldige ListenBrainz-gebruikersnaam (1–64 Latijnse letters, cijfers, _, - of .).",
+        ),
         "▶ Now playing: {track}" => Some("▶ Nu speelt: {track}"),
         "FLAC (lossless)" => Some("FLAC (verliesvrij)"),
         "🖼 HQ cover (1000px)" => Some("🖼 HQ-hoes (1000px)"),
@@ -334,26 +334,26 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             Some("Te veel nummers; importeer er maximaal {max} tegelijk.")
         }
         "Could not read that playlist file." => Some("Kon dat afspeellijstbestand niet lezen."),
-        "📊 Enable Last.fm stats in /settings first." => {
-            Some("📊 Schakel eerst Last.fm-statistieken in via /settings.")
+        "📊 Enable stats + collages in /settings first." => {
+            Some("📊 Schakel eerst statistieken + collages in via /settings.")
         }
-        "Connect your public Last.fm nickname with /lastfm <nick> first." => {
-            Some("Verbind je openbare Last.fm-nickname eerst met /lastfm <nick>.")
-        }
+        "No listening data yet. Play tracks here or connect ListenBrainz via /lb <nick>." => Some(
+            "Nog geen luistergegevens. Speel hier een paar nummers af of verbind ListenBrainz via /lb <nick>.",
+        ),
         "Usage: /profile [7d|1m|3m|6m|1y|all]" => Some("Gebruik: /profile [7d|1m|3m|6m|1y|all]"),
         "Usage: /collage <tracks|albums|artists> [3x3..10x10] [7d|1m|3m|6m|1y|all]" => {
             Some("Gebruik: /collage <tracks|albums|artists> [3x3..10x10] [7d|1m|3m|6m|1y|all]")
         }
-        "📊 <b>Last.fm: {name}</b>\nScrobbles (all time): <b>{playcount}</b>\nLibrary (all time): {tracks} tracks · {albums} albums · {artists} artists" => {
+        "📊 <b>{name}</b>\nListens (all time): <b>{playcount}</b>\nLibrary (all time): {tracks} tracks · {albums} albums · {artists} artists" => {
             Some(
-                "📊 <b>Last.fm: {name}</b>\nScrobbles (aller tijden): <b>{playcount}</b>\nBibliotheek (aller tijden): {tracks} nummers · {albums} albums · {artists} artiesten",
+                "📊 <b>{name}</b>\nLuisterbeurten (aller tijden): <b>{playcount}</b>\nBibliotheek (aller tijden): {tracks} nummers · {albums} albums · {artists} artiesten",
             )
         }
         "\nCountry: {country}" => Some("\nLand: {country}"),
         "\n\n<b>Top tracks ({period}):</b>" => Some("\n\n<b>Topnummers ({period}):</b>"),
         "🎨 Generating collage…" => Some("🎨 Collage maken…"),
-        "Could not build the collage (Last.fm returned no data)." => {
-            Some("Kon de collage niet maken (Last.fm gaf geen gegevens terug).")
+        "Could not build the collage (no listening data found for this period)." => {
+            Some("Kon de collage niet maken (geen luistergegevens gevonden voor deze periode).")
         }
         "⏳ Downloading: {track}" => Some("⏳ Downloaden: {track}"),
         "<b>Listening history</b> · {period}\n\n" => {

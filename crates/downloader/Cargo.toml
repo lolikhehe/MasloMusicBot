@@ -1,6 +1,6 @@
 ﻿[package]
 name = "downloader"
-description = "Download pipeline: yt-dlp orchestration, in-flight dedup, temp janitor"
+description = "Download pipeline: ytdlprs orchestration, in-flight dedup, temp janitor"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,10 +17,11 @@ serde_json.workspace = true
 storage.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["compat"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
-async_zip = { version = "0.0.19", features = ["tokio", "deflate"] }
+async_zip = { version = "0.0.19", features = ["tokio"] }
 
 [dev-dependencies]
 tempfile.workspace = true

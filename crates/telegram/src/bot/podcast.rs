@@ -16,9 +16,12 @@ use common::i18n;
 use common::time;
 use providers::feed::{Episode, FeedError, episode_guid_fallback, fnv1a_hex, url_is_public};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::warn;
 
 const MAX_FEEDS_PER_USER: i64 = 10;
@@ -28,6 +31,7 @@ const MAX_EPISODES_PER_PUSH: usize = 5;
 const MAX_FEED_FAILS: i32 = 5;
 const FEED_LEASE_SECS: i64 = 900;
 const POLL_BATCH: i64 = 20;
+const POLL_CONCURRENCY: usize = 4;
 const SUBSCRIBER_PACING: Duration = Duration::from_millis(80);
 
 /// `/pod` command entry point: list, delete by index, or subscribe to a URL.
@@ -117,6 +121,11 @@ async fn subscribe(
     }
     let url = url.as_str();
 
+    if state.db.count_user_feeds(user_id).await? >= MAX_FEEDS_PER_USER {
+        send_html(bot, msg.chat.id, i18n::podcast_limit_user(lang)).await?;
+        return Ok(());
+    }
+
     let snapshot = match client.fetch(url, None, None).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -126,11 +135,6 @@ async fn subscribe(
             return Ok(());
         }
     };
-
-    if state.db.count_user_feeds(user_id).await? >= MAX_FEEDS_PER_USER {
-        send_html(bot, msg.chat.id, i18n::podcast_limit_user(lang)).await?;
-        return Ok(());
-    }
 
     let now = time::unix_now();
     let before = state.db.count_feeds().await?;
@@ -222,23 +226,34 @@ pub async fn poll_feeds(state: &AppState, bot: &Bot) {
             return;
         }
     };
+    let mut jobs = JoinSet::new();
+    let sem = Arc::new(Semaphore::new(POLL_CONCURRENCY));
     for feed in due {
-        let lease = now.saturating_add(FEED_LEASE_SECS);
-        let claimed = match state.db.claim_feed(feed.id, feed.next_poll_at, lease).await {
-            Ok(claimed) => claimed,
-            Err(error) => {
-                warn!(%error, feed_id = feed.id, "feed claim failed");
-                continue;
+        let state = state.clone();
+        let bot = bot.clone();
+        let sem = sem.clone();
+        jobs.spawn(async move {
+            let Ok(_permit) = sem.acquire().await else {
+                return;
+            };
+            let lease = now.saturating_add(FEED_LEASE_SECS);
+            let claimed = match state.db.claim_feed(feed.id, feed.next_poll_at, lease).await {
+                Ok(claimed) => claimed,
+                Err(error) => {
+                    warn!(%error, feed_id = feed.id, "feed claim failed");
+                    return;
+                }
+            };
+            if !claimed {
+                return;
             }
-        };
-        if !claimed {
-            continue;
-        }
-        if let Err(error) = poll_one(state, bot, &feed, lease, now).await {
-            warn!(%error, feed_id = feed.id, "feed poll failed");
-        }
-        metrics::counter!("music_bot_feeds_polled_total").increment(1);
+            if let Err(error) = poll_one(&state, &bot, &feed, lease, now).await {
+                warn!(%error, feed_id = feed.id, "feed poll failed");
+            }
+            metrics::counter!("music_bot_feeds_polled_total").increment(1);
+        });
     }
+    while jobs.join_next().await.is_some() {}
 }
 
 /// Fetch one feed, reconcile its episodes and commit the new lease.
@@ -318,15 +333,17 @@ async fn poll_one(
         }
     };
 
-    let seen = state.db.episode_guids(feed.id).await?;
-    let seen: HashSet<&str> = seen.iter().map(String::as_str).collect();
-    let fresh: Vec<(String, &Episode)> = snapshot
+    let candidates: Vec<(String, &Episode)> = snapshot
         .episodes
         .iter()
-        .filter_map(|episode| {
-            let guid = episode_guid(episode);
-            (!seen.contains(guid.as_str())).then_some((guid, episode))
-        })
+        .map(|episode| (episode_guid(episode), episode))
+        .collect();
+    let candidate_guids: Vec<String> = candidates.iter().map(|(guid, _)| guid.clone()).collect();
+    let seen = state.db.episode_guids(feed.id, &candidate_guids).await?;
+    let seen: HashSet<&str> = seen.iter().map(String::as_str).collect();
+    let fresh: Vec<(String, &Episode)> = candidates
+        .into_iter()
+        .filter(|(guid, _)| !seen.contains(guid.as_str()))
         .take(MAX_EPISODES_PER_PUSH)
         .collect();
 
@@ -468,28 +485,34 @@ async fn deliver_episodes(
         }
     };
     let count = requests.len() as u32;
-    for subscriber in subscribers {
-        let mut text =
-            i18n::podcast_new_title(subscriber.language, &escape_html(feed_title), count);
-        let mut rows = Vec::with_capacity(requests.len());
-        let mut selections = Vec::with_capacity(requests.len());
-        for (index, (episode, request)) in episodes.iter().zip(&requests).enumerate() {
-            let title = &episode.1.title;
-            let escaped = escape_html(title);
+    let mut prepared = Vec::with_capacity(requests.len());
+    let mut selections = Vec::with_capacity(requests.len());
+    for (episode, request) in episodes.iter().zip(&requests) {
+        let title = &episode.1.title;
+        let id = state.new_selection_id();
+        prepared.push((
+            escape_html(title),
+            format!("⬇ {}", truncate(title, 60)),
+            format!("q:{id}"),
+        ));
+        selections.push((id, request));
+    }
+    if let Err(error) = state.put_selections(selection::TRACK, 0, &selections).await {
+        warn!(%error, feed_id, "could not store shared episode selections");
+        return;
+    }
+
+    let escaped_feed_title = escape_html(feed_title);
+    let total = subscribers.len();
+    for (sub_idx, subscriber) in subscribers.into_iter().enumerate() {
+        let mut text = i18n::podcast_new_title(subscriber.language, &escaped_feed_title, count);
+        let mut rows = Vec::with_capacity(prepared.len());
+        for (index, (escaped, label, callback)) in prepared.iter().enumerate() {
             text.push_str(&format!("\n{}. {escaped}", index + 1));
-            let id = state.new_selection_id();
             rows.push(vec![InlineKeyboardButton::callback(
-                format!("⬇ {}", truncate(title, 60)),
-                format!("q:{id}"),
+                label.clone(),
+                callback.clone(),
             )]);
-            selections.push((id, request));
-        }
-        if let Err(error) = state
-            .put_selections(selection::TRACK, subscriber.user_id, &selections)
-            .await
-        {
-            warn!(%error, user_id = subscriber.user_id, "could not store episode selections");
-            continue;
         }
         match bot
             .send_message(ChatId(subscriber.chat_id), text)
@@ -502,7 +525,9 @@ async fn deliver_episodes(
                 warn!(%error, user_id = subscriber.user_id, "episode delivery failed");
             }
         }
-        tokio::time::sleep(SUBSCRIBER_PACING).await;
+        if sub_idx + 1 < total {
+            tokio::time::sleep(SUBSCRIBER_PACING).await;
+        }
     }
 }
 

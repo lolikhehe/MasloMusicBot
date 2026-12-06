@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n                 COUNT(*)::BIGINT AS playcount,\n                 COUNT(DISTINCT l.track_key)::BIGINT AS tracks,\n                 COUNT(DISTINCT NULLIF(BTRIM(t.album), ''))::BIGINT AS albums,\n                 COUNT(DISTINCT NULLIF(BTRIM(l.performer), ''))::BIGINT AS artists\n             FROM listens l\n             LEFT JOIN (\n                 SELECT DISTINCT ON (track_key) track_key, album\n                 FROM tracks\n                 ORDER BY track_key, last_used_at DESC\n             ) t ON t.track_key = l.track_key\n             WHERE l.user_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "playcount",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "tracks",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "albums",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "artists",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "35ba2b7a21085d61563a1a816d9df5d2952aa69ed37e64a3993fa3ac9d6a7822"
+}

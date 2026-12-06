@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH dedup AS (\n                 INSERT INTO user_genre_tracks (user_id, track_key, created_at)\n                 SELECT $1, $2, $3\n                 WHERE EXISTS (SELECT 1 FROM users WHERE user_id = $1 AND genre_analysis = 1)\n                 ON CONFLICT DO NOTHING\n                 RETURNING 1\n             ),\n             e AS (\n                 INSERT INTO user_genre_events (user_id, genre, created_at)\n                 SELECT $1, g, $3 FROM dedup, unnest($4::text[]) AS g\n             ),\n             t AS (\n                 INSERT INTO user_genres (user_id, genre, listens, updated_at)\n                 SELECT $1, g, 1, $3 FROM dedup, unnest($4::text[]) AS g\n                 ON CONFLICT (user_id, genre) DO UPDATE SET\n                     listens = user_genres.listens + 1,\n                     updated_at = excluded.updated_at\n             )\n             SELECT EXISTS (SELECT 1 FROM dedup)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4588c92157afb9f4fd4a4ef014086860c30f3a0760e5b1077af1f9fa5f3b4a78"
+}

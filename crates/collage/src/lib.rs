@@ -3,11 +3,14 @@
 //! identical on the developer's Windows box and in the Linux container.
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
+use image::ImageEncoder;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::{self, FilterType};
-use image::{Rgba, RgbaImage};
+use image::{Rgb, RgbImage};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const FONT: &[u8] = include_bytes!("../../../assets/DejaVuSans.ttf");
 const CELL: u32 = 210;
@@ -15,13 +18,16 @@ const MARGIN: u32 = 18;
 const HEADER: u32 = 88;
 const FOOTER: u32 = 56;
 
-const BACKGROUND: Rgba<u8> = Rgba([16, 18, 24, 255]);
-const CELL_COLOR: Rgba<u8> = Rgba([34, 38, 48, 255]);
-const ACCENT: Rgba<u8> = Rgba([255, 118, 92, 255]);
-const TEXT: Rgba<u8> = Rgba([238, 240, 246, 255]);
+const BACKGROUND: Rgb<u8> = Rgb([16, 18, 24]);
+const CELL_COLOR: Rgb<u8> = Rgb([34, 38, 48]);
+const ACCENT: Rgb<u8> = Rgb([255, 118, 92]);
+const TEXT: Rgb<u8> = Rgb([238, 240, 246]);
 /// Row labels: dimmer than the title so the header keeps its hierarchy.
-const LABEL_TEXT: Rgba<u8> = Rgba([200, 205, 216, 255]);
-const MUTED: Rgba<u8> = Rgba([154, 161, 178, 255]);
+const LABEL_TEXT: Rgb<u8> = Rgb([200, 205, 216]);
+const MUTED: Rgb<u8> = Rgb([154, 161, 178]);
+
+static FONT_REF: LazyLock<FontRef<'static>> =
+    LazyLock::new(|| FontRef::try_from_slice(FONT).expect("embedded DejaVuSans.ttf is valid"));
 
 #[derive(Debug, Clone)]
 pub struct CollageItem {
@@ -33,8 +39,71 @@ pub struct CollageItem {
     pub cover: Option<Arc<[u8]>>,
 }
 
-fn font() -> FontRef<'static> {
-    FontRef::try_from_slice(FONT).expect("embedded DejaVuSans.ttf is valid")
+fn font() -> &'static FontRef<'static> {
+    &FONT_REF
+}
+
+fn save_png(canvas: &RgbImage, out: &Path, label: &str) -> Result<(), String> {
+    let file =
+        std::fs::File::create(out).map_err(|error| format!("cannot save {label}: {error}"))?;
+    let writer = std::io::BufWriter::new(file);
+    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, PngFilterType::Sub);
+    encoder
+        .write_image(
+            canvas.as_raw(),
+            canvas.width(),
+            canvas.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|error| format!("cannot save {label}: {error}"))
+}
+
+fn flatten_cover(decoded: image::DynamicImage) -> RgbImage {
+    if !decoded.color().has_alpha() {
+        return decoded.into_rgb8();
+    }
+    let rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut rgb = RgbImage::new(w, h);
+    for (dst, src) in rgb
+        .as_mut()
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(rgba.as_raw().as_chunks::<4>().0.iter())
+    {
+        let a = u16::from(src[3]);
+        let inv = 255 - a;
+        for ch in 0..3 {
+            dst[ch] =
+                ((u16::from(src[ch]) * a + u16::from(CELL_COLOR.0[ch]) * inv + 127) / 255) as u8;
+        }
+    }
+    rgb
+}
+
+/// Shrink an oversized cover image to `max_side` JPEG bytes right after
+/// download so a 10x10 collage does not hold 100 multi-megabyte raw buffers
+/// in memory while fetching the remaining cells.
+pub fn downscale_cover(bytes: &[u8], max_side: u32) -> Option<Vec<u8>> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let resized = if decoded.width() > max_side || decoded.height() > max_side {
+        decoded.resize(max_side, max_side, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgb = flatten_cover(resized);
+    let mut out = Vec::with_capacity(16 * 1024);
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, 85);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    Some(out)
 }
 
 fn measure(text: &str, size: f32, font: &FontRef<'_>) -> f32 {
@@ -45,12 +114,12 @@ fn measure(text: &str, size: f32, font: &FontRef<'_>) -> f32 {
 }
 
 fn draw(
-    canvas: &mut RgbaImage,
+    canvas: &mut RgbImage,
     text: &str,
     x: f32,
     baseline: f32,
     size: f32,
-    color: Rgba<u8>,
+    color: Rgb<u8>,
     font: &FontRef<'_>,
 ) {
     let scaled = font.as_scaled(PxScale::from(size));
@@ -70,11 +139,9 @@ fn draw(
                     && (px as u32) < canvas.width()
                     && (py as u32) < canvas.height()
                 {
-                    // Blend onto the opaque canvas: writing a low alpha would
-                    // punch transparent holes that viewers render as white.
-                    let alpha = (coverage * f32::from(color.0[3]) / 255.0).clamp(0.0, 1.0);
+                    let alpha = coverage.clamp(0.0, 1.0);
                     let background = canvas.get_pixel(px as u32, py as u32);
-                    let mut blended = Rgba([0, 0, 0, 255]);
+                    let mut blended = Rgb([0, 0, 0]);
                     for channel in 0..3 {
                         blended.0[channel] = (f32::from(color.0[channel]) * alpha
                             + f32::from(background.0[channel]) * (1.0 - alpha))
@@ -89,12 +156,12 @@ fn draw(
 }
 
 fn draw_centered(
-    canvas: &mut RgbaImage,
+    canvas: &mut RgbImage,
     text: &str,
     center_x: f32,
     baseline: f32,
     size: f32,
-    color: Rgba<u8>,
+    color: Rgb<u8>,
     font: &FontRef<'_>,
 ) {
     let x = center_x - measure(text, size, font) / 2.0;
@@ -104,70 +171,60 @@ fn draw_centered(
 /// Right-aligned text: a fixed column of counts reads cleaner than numbers
 /// dancing after each bar end.
 fn draw_right(
-    canvas: &mut RgbaImage,
+    canvas: &mut RgbImage,
     text: &str,
     right_x: f32,
     baseline: f32,
     size: f32,
-    color: Rgba<u8>,
+    color: Rgb<u8>,
     font: &FontRef<'_>,
 ) {
     let x = right_x - measure(text, size, font);
     draw(canvas, text, x, baseline, size, color, font);
 }
 
-fn fill_rect(canvas: &mut RgbaImage, x: u32, y: u32, width: u32, height: u32, color: Rgba<u8>) {
+fn fill_rect(canvas: &mut RgbImage, x: u32, y: u32, width: u32, height: u32, color: Rgb<u8>) {
     let x_end = (x + width).min(canvas.width());
     let y_end = (y + height).min(canvas.height());
     if x >= x_end || y >= y_end {
         return;
     }
-    let row_bytes = (x_end - x) as usize * 4;
-    let stride = canvas.width() as usize * 4;
-    // Build the row once, then memcpy it per scanline; per-pixel writes meant
-    // three bounds checks and a `put_pixel` call each.
-    let mut line = vec![0u8; row_bytes];
-    for pixel in line.as_chunks_mut::<4>().0 {
+    let row_bytes = (x_end - x) as usize * 3;
+    let stride = canvas.width() as usize * 3;
+    let data = canvas.as_mut();
+    let first_start = y as usize * stride + x as usize * 3;
+    for pixel in data[first_start..first_start + row_bytes]
+        .as_chunks_mut::<3>()
+        .0
+    {
         pixel.copy_from_slice(&color.0);
     }
-    let data = canvas.as_mut();
-    for py in y..y_end {
-        let start = py as usize * stride + x as usize * 4;
-        data[start..start + row_bytes].copy_from_slice(&line);
+    for py in (y + 1)..y_end {
+        let dst_start = py as usize * stride + x as usize * 3;
+        data.copy_within(first_start..first_start + row_bytes, dst_start);
     }
 }
 
-fn blend_rect(canvas: &mut RgbaImage, x: u32, y: u32, width: u32, height: u32, alpha: f32) {
+fn blend_rect(canvas: &mut RgbImage, x: u32, y: u32, width: u32, height: u32, alpha: f32) {
     let x_end = (x + width).min(canvas.width());
     let y_end = (y + height).min(canvas.height());
     if x >= x_end || y >= y_end {
         return;
     }
-    let factor = (1.0 - alpha).clamp(0.0, 1.0);
-    // 256-entry lookup instead of a float multiply per channel per pixel; the
-    // bottom shade alone darkens ~20 000 pixels per cover cell.
-    let mut lut = [0u8; 256];
-    for (value, slot) in lut.iter_mut().enumerate() {
-        *slot = (value as f32 * factor).round() as u8;
-    }
-    let row_bytes = (x_end - x) as usize * 4;
-    let stride = canvas.width() as usize * 4;
+    let scale = ((1.0 - alpha).clamp(0.0, 1.0) * 256.0).round() as u16;
+    let row_bytes = (x_end - x) as usize * 3;
+    let stride = canvas.width() as usize * 3;
     let data = canvas.as_mut();
     for py in y..y_end {
-        let start = py as usize * stride + x as usize * 4;
-        for pixel in data[start..start + row_bytes].as_chunks_mut::<4>().0 {
-            pixel[0] = lut[pixel[0] as usize];
-            pixel[1] = lut[pixel[1] as usize];
-            pixel[2] = lut[pixel[2] as usize];
-            // Keep the canvas opaque: transparent PNG covers would otherwise
-            // leave holes that viewers render as white.
-            pixel[3] = 255;
+        let start = py as usize * stride + x as usize * 3;
+        for channel in &mut data[start..start + row_bytes] {
+            *channel = ((u16::from(*channel) * scale + 128) >> 8) as u8;
         }
     }
 }
 
 /// Dark gradient behind the caption so text stays readable over any artwork.
-fn shade_bottom(canvas: &mut RgbaImage, x: u32, y: u32, width: u32, height: u32) {
+fn shade_bottom(canvas: &mut RgbImage, x: u32, y: u32, width: u32, height: u32) {
     for row in 0..height {
         let alpha = 0.88 * (row as f32 / height as f32).powi(2);
         blend_rect(canvas, x, y + row, width, 1, alpha);
@@ -226,9 +283,9 @@ pub fn render(title: &str, items: &[CollageItem], grid: u8, out: &Path) -> Resul
     let font = font();
     let width = MARGIN * 2 + grid * CELL;
     let height = HEADER + grid * CELL + FOOTER;
-    let mut canvas = RgbaImage::from_pixel(width, height, BACKGROUND);
+    let mut canvas = RgbImage::from_pixel(width, height, BACKGROUND);
 
-    draw(&mut canvas, title, MARGIN as f32, 46.0, 28.0, TEXT, &font);
+    draw(&mut canvas, title, MARGIN as f32, 46.0, 28.0, TEXT, font);
     draw(
         &mut canvas,
         "MasloMusicBot · Last.fm",
@@ -236,12 +293,12 @@ pub fn render(title: &str, items: &[CollageItem], grid: u8, out: &Path) -> Resul
         72.0,
         14.0,
         MUTED,
-        &font,
+        font,
     );
 
     // Album/artist collages show the same artwork in several cells; decode and
     // resize every unique cover once per render (keyed by the shared `Arc`).
-    let mut covers: HashMap<usize, Option<RgbaImage>> = HashMap::new();
+    let mut covers: HashMap<usize, Option<RgbImage>> = HashMap::new();
     for index in 0..(grid * grid) as usize {
         let row = index / grid as usize;
         let column = index % grid as usize;
@@ -271,9 +328,11 @@ pub fn render(title: &str, items: &[CollageItem], grid: u8, out: &Path) -> Resul
                     // Triangle is several times cheaper than Lanczos3 at this
                     // scale; the 202 px cell makes the difference invisible.
                     .map(|decoded| {
-                        decoded
-                            .resize_to_fill(inner_w, inner_h, FilterType::Triangle)
-                            .to_rgba8()
+                        flatten_cover(decoded.resize_to_fill(
+                            inner_w,
+                            inner_h,
+                            FilterType::Triangle,
+                        ))
                     })
             });
         }
@@ -281,7 +340,7 @@ pub fn render(title: &str, items: &[CollageItem], grid: u8, out: &Path) -> Resul
             .and_then(|pointer| covers.get(&pointer))
             .and_then(Option::as_ref)
         {
-            imageops::overlay(&mut canvas, cover, i64::from(inner_x), i64::from(inner_y));
+            imageops::replace(&mut canvas, cover, i64::from(inner_x), i64::from(inner_y));
             has_cover = true;
             shade_bottom(&mut canvas, inner_x, inner_y + inner_h - 96, inner_w, 96);
         }
@@ -292,7 +351,7 @@ pub fn render(title: &str, items: &[CollageItem], grid: u8, out: &Path) -> Resul
             label.push_str(" — ");
             label.push_str(artist);
         }
-        let lines = wrap(&label, inner_w as f32 - 24.0, 3, 18.0, &font);
+        let lines = wrap(&label, inner_w as f32 - 24.0, 3, 18.0, font);
         let text_top = if has_cover {
             inner_y + inner_h - 92
         } else {
@@ -306,7 +365,7 @@ pub fn render(title: &str, items: &[CollageItem], grid: u8, out: &Path) -> Resul
                 text_top as f32 + line_index as f32 * 22.0,
                 18.0,
                 TEXT,
-                &font,
+                font,
             );
         }
         draw_centered(
@@ -316,13 +375,11 @@ pub fn render(title: &str, items: &[CollageItem], grid: u8, out: &Path) -> Resul
             inner_y as f32 + inner_h as f32 - 12.0,
             16.0,
             ACCENT,
-            &font,
+            font,
         );
     }
 
-    canvas
-        .save(out)
-        .map_err(|error| format!("cannot save collage: {error}"))
+    save_png(&canvas, out, "collage")
 }
 
 /// One column of the genre histogram.
@@ -357,7 +414,7 @@ pub fn render_bars(
     // Label column fits the longest label; absurdly long ones truncate.
     let longest = items
         .iter()
-        .map(|item| measure(&item.label, LABEL_FONT, &font))
+        .map(|item| measure(&item.label, LABEL_FONT, font))
         .fold(0.0_f32, f32::max);
     let label_zone = (longest + 16.0).min(520.0) as u32;
     let plot_left = MARGIN + label_zone + 26;
@@ -371,9 +428,9 @@ pub fn render_bars(
         .max()
         .unwrap_or(1)
         .max(1);
-    let mut canvas = RgbaImage::from_pixel(WIDTH, height, BACKGROUND);
+    let mut canvas = RgbImage::from_pixel(WIDTH, height, BACKGROUND);
 
-    draw(&mut canvas, title, MARGIN as f32, 56.0, 36.0, TEXT, &font);
+    draw(&mut canvas, title, MARGIN as f32, 56.0, 36.0, TEXT, font);
     draw(
         &mut canvas,
         subtitle,
@@ -381,13 +438,13 @@ pub fn render_bars(
         86.0,
         17.0,
         MUTED,
-        &font,
+        font,
     );
 
     for (index, item) in items.iter().enumerate() {
         let row_top = HEADER_H + index as u32 * row_h;
         let baseline = row_top as f32 + row_h as f32 / 2.0 + 7.0;
-        let label = wrap(&item.label, label_zone as f32, 1, LABEL_FONT, &font)
+        let label = wrap(&item.label, label_zone as f32, 1, LABEL_FONT, font)
             .into_iter()
             .next()
             .unwrap_or_default();
@@ -398,7 +455,7 @@ pub fn render_bars(
             baseline,
             LABEL_FONT,
             LABEL_TEXT,
-            &font,
+            font,
         );
 
         let bar_thickness = row_h - 24;
@@ -415,15 +472,15 @@ pub fn render_bars(
         // The count lives at the bar tip, never stranded in a far column.
         let count = item.value.to_string();
         let tip = (plot_left + bar_len) as f32;
-        if bar_len as f32 >= measure(&count, COUNT_FONT, &font) + 30.0 {
+        if bar_len as f32 >= measure(&count, COUNT_FONT, font) + 30.0 {
             draw_right(
                 &mut canvas,
                 &count,
                 tip - 12.0,
                 baseline,
                 COUNT_FONT,
-                Rgba([26, 18, 16, 255]),
-                &font,
+                Rgb([26, 18, 16]),
+                font,
             );
         } else {
             draw(
@@ -433,7 +490,7 @@ pub fn render_bars(
                 baseline,
                 COUNT_FONT,
                 MUTED,
-                &font,
+                font,
             );
         }
     }
@@ -445,11 +502,9 @@ pub fn render_bars(
         height as f32 - 27.0,
         15.0,
         MUTED,
-        &font,
+        font,
     );
-    canvas
-        .save(out)
-        .map_err(|error| format!("cannot save chart: {error}"))
+    save_png(&canvas, out, "chart")
 }
 
 /// RGB triplet for one dynamics series. Kept dependency-free so callers do not
@@ -514,7 +569,7 @@ pub struct LineSeries {
     pub values: Vec<u64>,
 }
 
-fn draw_segment(canvas: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgba<u8>) {
+fn draw_segment(canvas: &mut RgbImage, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgb<u8>) {
     let dx = x1 - x0;
     let dy = y1 - y0;
     let steps = dx.abs().max(dy.abs()).max(1);
@@ -545,9 +600,9 @@ pub fn render_lines(
     const PLOT_BOTTOM: u32 = 580;
     const PLOT_LEFT: u32 = 96;
     const PLOT_RIGHT: u32 = 1_150;
-    let mut canvas = RgbaImage::from_pixel(WIDTH, HEIGHT, BACKGROUND);
+    let mut canvas = RgbImage::from_pixel(WIDTH, HEIGHT, BACKGROUND);
 
-    draw(&mut canvas, title, MARGIN as f32, 48.0, 30.0, TEXT, &font);
+    draw(&mut canvas, title, MARGIN as f32, 48.0, 30.0, TEXT, font);
     draw(
         &mut canvas,
         subtitle,
@@ -555,7 +610,7 @@ pub fn render_lines(
         84.0,
         15.0,
         MUTED,
-        &font,
+        font,
     );
 
     let max_value = series
@@ -564,19 +619,20 @@ pub fn render_lines(
         .max()
         .unwrap_or(1)
         .max(1);
-    let grid = Rgba([64, 70, 86, 255]);
+    let grid = Rgb([64, 70, 86]);
     for step in 0..=4u32 {
         let y = PLOT_TOP + (PLOT_BOTTOM - PLOT_TOP) * step / 4;
         fill_rect(&mut canvas, PLOT_LEFT, y, PLOT_RIGHT - PLOT_LEFT, 1, grid);
         let value = max_value * u64::from(4 - step) / 4;
+        let value_str = value.to_string();
         draw(
             &mut canvas,
-            &value.to_string(),
-            PLOT_LEFT as f32 - 12.0 - measure(&value.to_string(), 13.0, &font),
+            &value_str,
+            PLOT_LEFT as f32 - 12.0 - measure(&value_str, 13.0, font),
             y as f32 - 8.0,
             13.0,
             MUTED,
-            &font,
+            font,
         );
     }
     fill_rect(
@@ -603,12 +659,12 @@ pub fn render_lines(
             PLOT_BOTTOM as f32 + 26.0,
             13.0,
             MUTED,
-            &font,
+            font,
         );
     }
 
     for line in series {
-        let color = Rgba([line.color.r, line.color.g, line.color.b, 255]);
+        let color = Rgb([line.color.r, line.color.g, line.color.b]);
         let mut previous: Option<(i32, i32)> = None;
         for index in 0..count {
             let value = line.values.get(index).copied().unwrap_or(0);
@@ -636,7 +692,7 @@ pub fn render_lines(
             y - 11,
             14,
             14,
-            Rgba([line.color.r, line.color.g, line.color.b, 255]),
+            Rgb([line.color.r, line.color.g, line.color.b]),
         );
         draw(
             &mut canvas,
@@ -645,7 +701,7 @@ pub fn render_lines(
             y as f32,
             15.0,
             TEXT,
-            &font,
+            font,
         );
     }
 
@@ -656,11 +712,9 @@ pub fn render_lines(
         HEIGHT as f32 - 12.0,
         12.0,
         MUTED,
-        &font,
+        font,
     );
-    canvas
-        .save(out)
-        .map_err(|error| format!("cannot save dynamics chart: {error}"))
+    save_png(&canvas, out, "dynamics chart")
 }
 
 #[cfg(test)]
@@ -745,6 +799,7 @@ mod tests {
 
     #[test]
     fn renders_cover_cells_without_panicking() {
+        use image::{Rgba, RgbaImage};
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("with-covers.png");
         let source = RgbaImage::from_pixel(200, 200, Rgba([120, 80, 200, 255]));

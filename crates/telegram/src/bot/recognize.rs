@@ -7,9 +7,12 @@ use crate::state::AppState;
 use common::domain::{Lang, UserRecord};
 use common::error::{DownloadError, HandlerResult};
 use common::i18n;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use teloxide::net::Download;
 use teloxide::prelude::*;
-use teloxide::types::{File, FileId, InlineKeyboardMarkup, Message, ParseMode};
+use teloxide::types::{FileId, InlineKeyboardMarkup, Message, ParseMode};
+use tokio::io::AsyncWrite;
 use tracing::warn;
 
 const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
@@ -17,11 +20,49 @@ const RECOGNIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15
 
 /// Removes the recognition scratch directory on every exit path, including
 /// cancellation of the surrounding timeout.
-struct TempGuard(std::path::PathBuf);
+struct TempGuard(Option<std::path::PathBuf>);
 
 impl Drop for TempGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+struct BoundedFileWriter {
+    file: tokio::fs::File,
+    written: usize,
+    max: usize,
+}
+
+impl AsyncWrite for BoundedFileWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.written.saturating_add(data.len()) > self.max {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "recognition audio exceeds maximum size",
+            )));
+        }
+        match Pin::new(&mut self.file).poll_write(cx, data) {
+            Poll::Ready(Ok(n)) => {
+                self.written = self.written.saturating_add(n);
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.file).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.file).poll_shutdown(cx)
     }
 }
 
@@ -81,9 +122,17 @@ pub async fn handle_recognize(
     let search_source = user.search_source;
     tokio::spawn(async move {
         let work = async {
-            let bytes = download(&bot, &file).await?;
-            if bytes.len() > MAX_FILE_BYTES {
-                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(None);
+            let _permit = state.recognize_sem.acquire().await.ok();
+            let local_path = std::path::Path::new(&file.path);
+            if local_path.is_absolute() {
+                let matches = acoustid.identify(local_path).await?;
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    matches.into_iter().max_by(|a, b| {
+                        a.score
+                            .partial_cmp(&b.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    }),
+                );
             }
             // TempGuard removes the whole subtree on every exit path,
             // including errors and cancellation of the surrounding timeout.
@@ -92,10 +141,21 @@ pub async fn handle_recognize(
                 .tmp_dir
                 .join(format!("recognize-{}", uuid::Uuid::new_v4().simple()));
             tokio::fs::create_dir_all(&subdir).await?;
-            let _guard = TempGuard(subdir.clone());
+            let mut guard = TempGuard(Some(subdir.clone()));
             let path = subdir.join("audio");
-            tokio::fs::write(&path, &bytes).await?;
+            {
+                let out = tokio::fs::File::create(&path).await?;
+                let mut writer = BoundedFileWriter {
+                    file: out,
+                    written: 0,
+                    max: MAX_FILE_BYTES,
+                };
+                bot.download_file(&file.path, &mut writer).await?;
+                tokio::io::AsyncWriteExt::flush(&mut writer).await?;
+            }
             let matches = acoustid.identify(&path).await?;
+            guard.0 = None;
+            let _ = tokio::fs::remove_dir_all(&subdir).await;
             Ok(matches.into_iter().max_by(|a, b| {
                 a.score
                     .partial_cmp(&b.score)
@@ -175,20 +235,4 @@ async fn send_usage(bot: &Bot, msg: &Message, lang: Lang) {
 
 async fn send_usage_text(bot: &Bot, chat: ChatId, text: impl Into<String>) {
     let _ = crate::bot::send::send_html(bot, chat, text).await;
-}
-
-/// Local Bot API servers return an absolute path on the shared volume; the
-/// HTTP `/file` endpoint is unavailable in that mode. Fall back to Teloxide's
-/// downloader for cloud API paths.
-async fn download(
-    bot: &Bot,
-    file: &File,
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    if std::path::Path::new(&file.path).is_absolute() {
-        Ok(tokio::fs::read(&file.path).await?)
-    } else {
-        let mut bytes = Vec::new();
-        bot.download_file(&file.path, &mut bytes).await?;
-        Ok(bytes)
-    }
 }

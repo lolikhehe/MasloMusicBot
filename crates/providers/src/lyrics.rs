@@ -96,9 +96,12 @@ impl LyricsClient {
 
     /// LRCLIB only — used by the "other source" button.
     pub async fn fetch_lrclib(&self, artist: Option<&str>, title: &str) -> Option<Lyrics> {
-        self.lrclib_get(artist, title)
-            .await
-            .or(self.lrclib_search(artist, title).await)
+        if artist.is_some_and(|a| !a.trim().is_empty())
+            && let Some(lyrics) = self.lrclib_get(artist, title).await
+        {
+            return Some(lyrics);
+        }
+        self.lrclib_search(artist, title).await
     }
 
     /// lyrics.ovh only — used by the "other source" button.
@@ -344,6 +347,62 @@ mod tests {
             .expect("lyrics");
         assert_eq!(lyrics.text, "Hello\nWorld");
         assert_eq!(lyrics.source, LyricsSource::LrclibSynced);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_lrclib_short_circuits_search_on_get_hit_and_skips_get_without_artist() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let g = get_calls.clone();
+        let s = search_calls.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = vec![0u8; 4096];
+                let Ok(read) = socket.read(&mut buffer).await else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = if path.starts_with("/api/get") {
+                    g.fetch_add(1, Ordering::Relaxed);
+                    "{\"plainLyrics\":\"Direct hit\",\"syncedLyrics\":null,\"instrumental\":false}"
+                } else {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    "[{\"plainLyrics\":\"Search hit\",\"syncedLyrics\":null,\"instrumental\":false}]"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let base = format!("http://{addr}");
+        let c = client(&base, &base);
+        let hit = c
+            .fetch_lrclib(Some("Artist"), "Title")
+            .await
+            .expect("get hit");
+        assert_eq!(hit.text, "Direct hit");
+        assert_eq!(get_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(search_calls.load(Ordering::Relaxed), 0);
+
+        let no_artist = c.fetch_lrclib(None, "Title").await.expect("search hit");
+        assert_eq!(no_artist.text, "Search hit");
+        assert_eq!(get_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(search_calls.load(Ordering::Relaxed), 1);
         task.abort();
     }
 
