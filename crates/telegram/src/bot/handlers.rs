@@ -18,7 +18,7 @@ use storage::Db;
 use teloxide::prelude::*;
 use teloxide::types::{
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message,
-    MessageEntityKind, MessageId, ParseMode,
+    MessageEntityKind, MessageId, ParseMode, ThreadId,
 };
 use tracing::{debug, info, warn};
 
@@ -167,6 +167,7 @@ pub async fn handle_channel_post(state: AppState, bot: Bot, msg: Message) -> Han
         &state,
         &bot,
         msg.chat.id,
+        None,
         chat_id,
         &channel_user,
         request,
@@ -254,13 +255,36 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
         if (user.banned && !state.config.is_admin(user_id)) || !allowed_res? {
             return Ok(());
         }
-        info!(user_id, "handling group music link");
+        info!(
+            user_id,
+            chat_id = msg.chat.id.0,
+            thread_id = ?msg.thread_id.map(|t| t.0.0),
+            "handling group music link"
+        );
         return match parsed {
             ParsedInput::Track(request) => {
-                handle_track(&state, &bot, msg.chat.id, user_id, &user, request).await
+                handle_track(
+                    &state,
+                    &bot,
+                    msg.chat.id,
+                    msg.thread_id,
+                    user_id,
+                    &user,
+                    request,
+                )
+                .await
             }
             ParsedInput::Album(album) => {
-                handle_album(&state, &bot, msg.chat.id, user.lang, album, user_id).await
+                handle_album(
+                    &state,
+                    &bot,
+                    msg.chat.id,
+                    msg.thread_id,
+                    user.lang,
+                    album,
+                    user_id,
+                )
+                .await
             }
             _ => Ok(()),
         };
@@ -307,35 +331,60 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
     // hidden URL entity, which is the common case.
     info!(user_id, "handling input");
 
-    handle_user_input(&state, &bot, msg.chat.id, user_id, &user, &input).await
+    handle_user_input(
+        &state,
+        &bot,
+        msg.chat.id,
+        msg.thread_id,
+        user_id,
+        &user,
+        &input,
+    )
+    .await
 }
 
 pub(crate) async fn handle_user_input(
     state: &AppState,
     bot: &Bot,
     chat: ChatId,
+    thread_id: Option<ThreadId>,
     user_id: i64,
     user: &common::domain::UserRecord,
     input: &str,
 ) -> HandlerResult {
     let lang = user.lang;
     match parse_input(input) {
-        ParsedInput::Track(request) => handle_track(state, bot, chat, user_id, user, request).await,
-        ParsedInput::Album(album) => handle_album(state, bot, chat, lang, album, user_id).await,
+        ParsedInput::Track(request) => {
+            handle_track(state, bot, chat, thread_id, user_id, user, request).await
+        }
+        ParsedInput::Album(album) => {
+            handle_album(state, bot, chat, thread_id, lang, album, user_id).await
+        }
         ParsedInput::Search(query) => {
             let query = query.trim();
             if query.is_empty() {
-                send::send_html(bot, chat, i18n::no_results(lang)).await?;
+                send::send_html_in(bot, chat, thread_id, i18n::no_results(lang)).await?;
                 Ok(())
             } else {
-                handle_search(state, bot, chat, lang, query, user.search_source, user_id).await
+                handle_search(
+                    state,
+                    bot,
+                    chat,
+                    thread_id,
+                    lang,
+                    query,
+                    user.search_source,
+                    user_id,
+                )
+                .await
             }
         }
         ParsedInput::Unsupported(reason) => {
             warn!(%reason, "unsupported input");
-            send::send_html(
+            send::send_html_in(
                 bot,
                 chat,
+                thread_id,
                 i18n::error(lang, &DownloadError::Unsupported(reason)),
             )
             .await?;
@@ -348,24 +397,27 @@ async fn handle_track(
     state: &AppState,
     bot: &Bot,
     chat: ChatId,
+    thread_id: Option<ThreadId>,
     user_id: i64,
     user: &UserRecord,
     request: TrackRequest,
 ) -> HandlerResult {
-    handle_track_with_mode(state, bot, chat, user_id, user, request, false).await
+    handle_track_with_mode(state, bot, chat, thread_id, user_id, user, request, false).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_track_with_mode(
     state: &AppState,
     bot: &Bot,
     chat: ChatId,
+    thread_id: Option<ThreadId>,
     user_id: i64,
     user: &UserRecord,
     request: TrackRequest,
     silent: bool,
 ) -> HandlerResult {
     let lang = user.lang;
-    if try_cache_send(state, bot, chat, &request.key, user_id, user).await? {
+    if try_cache_send_in(state, bot, chat, thread_id, &request.key, user_id, user).await? {
         return Ok(());
     }
 
@@ -381,6 +433,7 @@ async fn handle_track_with_mode(
             serde_json::json!({
                 "key": key,
                 "chat_id": chat.0,
+                "thread_id": thread_id.map(|t| t.0.0),
                 "request": &request,
                 "silent": silent,
             }),
@@ -390,7 +443,7 @@ async fn handle_track_with_mode(
         Ok(true) => {}
         Ok(false) => {
             if !silent {
-                send::send_html(bot, chat, i18n::job_already_running(lang)).await?;
+                send::send_html_in(bot, chat, thread_id, i18n::job_already_running(lang)).await?;
             }
             return Ok(());
         }
@@ -398,39 +451,52 @@ async fn handle_track_with_mode(
             let boxed: BoxError = Box::new(error);
             warn!(%boxed, "could not enqueue track job");
             if !silent {
-                send::send_html(bot, chat, error_text(lang, &boxed)).await?;
+                send::send_html_in(bot, chat, thread_id, error_text(lang, &boxed)).await?;
             }
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_search(
     state: &AppState,
     bot: &Bot,
     chat: ChatId,
+    thread_id: Option<ThreadId>,
     lang: Lang,
     query: &str,
     search_source: common::domain::Provider,
     user_id: i64,
 ) -> HandlerResult {
     let query: String = query.chars().take(200).collect();
-    let (progress_res, search_res) = tokio::join!(
-        send::send_html(bot, chat, i18n::searching(lang)),
+    // Send a typing indicator instead of a "Searching..." placeholder edited
+    // in place: rapid sendMessage -> editMessageText adding an inline keyboard
+    // can stay stuck on "Searching..." on mobile clients in linked discussion
+    // groups. Sending the final results message directly matches /settings.
+    let (_, search_res) = tokio::join!(
+        send::send_typing(bot, chat, thread_id),
         state.manager.search(&query, 9, search_source),
     );
-    let progress = progress_res?;
     // The ninth result is only a sentinel: it decides whether the
     // "more results" button appears.
     let results = match search_res {
         Ok(results) => results,
         Err(error) => {
-            let _ = edit_html(bot, chat, progress.id, i18n::error(lang, &error)).await;
+            warn!(
+                %error,
+                chat_id = chat.0,
+                thread_id = ?thread_id.map(|t| t.0.0),
+                user_id,
+                source = ?search_source,
+                "track search failed"
+            );
+            let _ = send::send_html_in(bot, chat, thread_id, i18n::error(lang, &error)).await;
             return Ok(());
         }
     };
     if results.is_empty() {
-        let _ = edit_html(bot, chat, progress.id, i18n::no_results(lang)).await;
+        let _ = send::send_html_in(bot, chat, thread_id, i18n::no_results(lang)).await;
         return Ok(());
     }
 
@@ -477,10 +543,7 @@ async fn handle_search(
         state.db.put_selections(&db_rows),
     );
     let heard = heard_res.unwrap_or_default();
-    if let Err(error) = put_res {
-        let _ = bot.delete_message(chat, progress.id).await;
-        return Err(error.into());
-    }
+    put_res?;
 
     let mut rows = Vec::with_capacity(page.len() + 1);
     for (offset, (selection_id, result)) in track_ids.into_iter().zip(&page).enumerate() {
@@ -504,18 +567,26 @@ async fn handle_search(
     let keyboard = InlineKeyboardMarkup::new(rows);
     let header = i18n::search_results(lang, &escape_html(&query), result_count);
 
-    let edited = bot
-        .edit_message_text(chat, progress.id, header.clone())
-        .parse_mode(ParseMode::Html)
-        .reply_markup(keyboard.clone())
-        .await;
-    if edited.is_err() {
-        let _ = bot.delete_message(chat, progress.id).await;
-        bot.send_message(chat, header)
+    let sent = send::with_retry_after(|| {
+        let mut request = bot
+            .send_message(chat, header.clone())
             .parse_mode(ParseMode::Html)
-            .reply_markup(keyboard)
-            .await?;
-    }
+            .reply_markup(keyboard.clone());
+        if let Some(tid) = thread_id {
+            request = request.message_thread_id(tid);
+        }
+        request
+    })
+    .await?;
+    info!(
+        chat_id = chat.0,
+        thread_id = ?thread_id.map(|t| t.0.0),
+        message_id = sent.id.0,
+        user_id,
+        source = ?search_source,
+        count = result_count,
+        "sent search results"
+    );
     Ok(())
 }
 
@@ -720,12 +791,13 @@ async fn handle_album(
     state: &AppState,
     bot: &Bot,
     chat: ChatId,
+    thread_id: Option<ThreadId>,
     lang: Lang,
     album_ref: common::domain::AlbumRef,
     user_id: i64,
 ) -> HandlerResult {
     let (progress_res, album_res) = tokio::join!(
-        send::send_html(bot, chat, i18n::album_loading(lang)),
+        send::send_html_in(bot, chat, thread_id, i18n::album_loading(lang)),
         state.manager.resolve_album(&album_ref),
     );
     let progress = progress_res?;
@@ -869,6 +941,21 @@ pub async fn deliver_album(
     album: common::domain::Album,
     job: Option<(String, Db)>,
 ) -> Result<usize, BoxError> {
+    deliver_album_in(state, bot, chat, None, progress, user_id, user, album, job).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_album_in(
+    state: &AppState,
+    bot: &Bot,
+    chat: ChatId,
+    thread_id: Option<ThreadId>,
+    progress: MessageId,
+    user_id: i64,
+    user: &common::domain::UserRecord,
+    album: common::domain::Album,
+    job: Option<(String, Db)>,
+) -> Result<usize, BoxError> {
     let lang = user.lang;
     let quality = user.quality;
     let total = album.tracks.len();
@@ -955,10 +1042,11 @@ pub async fn deliver_album(
             {
                 return (track_title, Err(cancelled_error().into()));
             }
-            let result = deliver_track_inner(
+            let result = deliver_track_inner_in(
                 &state,
                 &bot_clone,
                 chat,
+                thread_id,
                 track,
                 user_id,
                 &user_clone,
@@ -1462,6 +1550,19 @@ pub async fn try_cache_send(
     user_id: i64,
     user: &common::domain::UserRecord,
 ) -> Result<bool, BoxError> {
+    try_cache_send_in(state, bot, chat, None, key, user_id, user).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn try_cache_send_in(
+    state: &AppState,
+    bot: &Bot,
+    chat: ChatId,
+    thread_id: Option<ThreadId>,
+    key: &TrackKey,
+    user_id: i64,
+    user: &common::domain::UserRecord,
+) -> Result<bool, BoxError> {
     if uses_custom_audio(user) {
         return Ok(false);
     }
@@ -1481,7 +1582,16 @@ pub async fn try_cache_send(
     // tags actually changed it. Analyzer-only enrichment stays in that task.
     let caption_meta = cached.meta.clone();
     let caption = tags_caption(&caption_meta, tags_enabled);
-    match send::send_cached(bot, chat, &cached, caption.clone(), fav_markup.clone()).await {
+    match send::send_cached_in(
+        bot,
+        chat,
+        thread_id,
+        &cached,
+        caption.clone(),
+        fav_markup.clone(),
+    )
+    .await
+    {
         Ok(message_id) => {
             state.maybe_track_deletion(user_id, chat, message_id, user.auto_delete_hours);
             if user_id > 0 {
@@ -1587,12 +1697,26 @@ pub async fn deliver_track_inner(
     user: &common::domain::UserRecord,
     job: Option<(String, Db)>,
 ) -> Result<Delivery, BoxError> {
+    deliver_track_inner_in(state, bot, chat, None, request, user_id, user, job).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_track_inner_in(
+    state: &AppState,
+    bot: &Bot,
+    chat: ChatId,
+    thread_id: Option<ThreadId>,
+    request: TrackRequest,
+    user_id: i64,
+    user: &common::domain::UserRecord,
+    job: Option<(String, Db)>,
+) -> Result<Delivery, BoxError> {
     let quality = user.quality;
     let tags_enabled = user.tags_enabled;
     let hq_cover = user.hq_cover;
     let genre_analysis = user.genre_analysis;
     let enrich = tags_enabled || genre_analysis;
-    if try_cache_send(state, bot, chat, &request.key, user_id, user).await? {
+    if try_cache_send_in(state, bot, chat, thread_id, &request.key, user_id, user).await? {
         return Ok(Delivery::Cached);
     }
 
@@ -1645,7 +1769,7 @@ pub async fn deliver_track_inner(
         .record(download_started.elapsed().as_secs_f64());
 
     // Another request may have finished while we downloaded.
-    if try_cache_send(state, bot, chat, &request.key, user_id, user).await? {
+    if try_cache_send_in(state, bot, chat, thread_id, &request.key, user_id, user).await? {
         return Ok(Delivery::Cached);
     }
 
@@ -1670,13 +1794,14 @@ pub async fn deliver_track_inner(
     let caption =
         caption_with_flac_fallback(tags_caption(&prepared.meta, tags_enabled), flac_fell_back);
     let upload_started = Instant::now();
-    let message = match send::send_prepared(bot, chat, &prepared, caption, fav_markup).await {
-        Ok(message) => message,
-        Err(error) => {
-            warn!(key = %request.key, %error, "track upload to Telegram failed");
-            return Err(error.into());
-        }
-    };
+    let message =
+        match send::send_prepared_in(bot, chat, thread_id, &prepared, caption, fav_markup).await {
+            Ok(message) => message,
+            Err(error) => {
+                warn!(key = %request.key, %error, "track upload to Telegram failed");
+                return Err(error.into());
+            }
+        };
     state.maybe_track_deletion(user_id, chat, message.id, user.auto_delete_hours);
     metrics::histogram!("music_bot_upload_seconds").record(upload_started.elapsed().as_secs_f64());
 

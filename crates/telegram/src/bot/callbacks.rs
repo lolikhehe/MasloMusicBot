@@ -5,7 +5,7 @@ use crate::bot::commands::{
     settings_keyboard,
 };
 use crate::bot::handlers::{
-    ask_album_confirmation, edit_html, escape_html, hq_cover_url, try_cache_send,
+    ask_album_confirmation, edit_html, escape_html, hq_cover_url, try_cache_send_in,
 };
 use crate::state::AppState;
 use common::domain::{AlbumRef, Provider, UserRecord};
@@ -53,7 +53,8 @@ fn is_not_modified(error: &teloxide::RequestError) -> bool {
 pub async fn handle_callback(state: AppState, bot: Bot, query: CallbackQuery) -> HandlerResult {
     let query_id = query.id.clone();
     let result = handle_callback_inner(state, bot.clone(), query).await;
-    if result.is_err() {
+    if let Err(ref error) = result {
+        warn!(%error, query_id = %query_id, "callback handler failed");
         let _ = bot.answer_callback_query(query_id).await;
     }
     result
@@ -79,6 +80,16 @@ async fn handle_callback_inner(state: AppState, bot: Bot, query: CallbackQuery) 
         let _ = bot.answer_callback_query(query.id.clone()).await;
         return Ok(());
     };
+    let data_prefix = data.split(':').next().unwrap_or(data);
+    let reg_msg = query.regular_message();
+    info!(
+        user_id,
+        kind = data_prefix,
+        chat_id = ?reg_msg.map(|m| m.chat.id.0),
+        thread_id = ?reg_msg.and_then(|m| m.thread_id).map(|t| t.0.0),
+        has_message = reg_msg.is_some(),
+        "handling callback"
+    );
 
     if let Some(id) = data.strip_prefix("q:") {
         handle_selection(&state, &bot, &query, id, &user).await?;
@@ -373,10 +384,15 @@ async fn handle_selection(
 ) -> HandlerResult {
     let lang = user.lang;
     let Some(message) = query.regular_message() else {
+        warn!(
+            selection_id,
+            "track selection callback has no regular message"
+        );
         let _ = bot.answer_callback_query(query.id.clone()).await;
         return Ok(());
     };
     let chat = message.chat.id;
+    let thread_id = message.thread_id;
     let message_id = message.id;
     let user_id = query.from.id.0 as i64;
 
@@ -388,6 +404,12 @@ async fn handle_selection(
         ),
     );
     if !allowed_res? {
+        info!(
+            user_id,
+            chat_id = chat.0,
+            selection_id,
+            "track selection rate limited"
+        );
         let (_, _) = tokio::join!(
             edit_html(
                 bot,
@@ -401,6 +423,12 @@ async fn handle_selection(
     }
 
     let Some(request) = sel_res? else {
+        info!(
+            user_id,
+            chat_id = chat.0,
+            selection_id,
+            "track selection expired"
+        );
         let (_, _) = tokio::join!(
             edit_html(bot, chat, message_id, i18n::selection_expired(lang)),
             bot.answer_callback_query(query.id.clone()),
@@ -409,38 +437,69 @@ async fn handle_selection(
     };
 
     // A cache hit is still served inline: no download, no worker job.
-    if try_cache_send(state, bot, chat, &request.key, user_id, user).await? {
-        let _ = bot.answer_callback_query(query.id.clone()).await;
+    if try_cache_send_in(state, bot, chat, thread_id, &request.key, user_id, user).await? {
+        info!(
+            user_id,
+            chat_id = chat.0,
+            thread_id = ?thread_id.map(|t| t.0.0),
+            key = %request.key,
+            "served track selection from cache"
+        );
+        if let Err(error) = bot.answer_callback_query(query.id.clone()).await {
+            warn!(%error, selection_id, "answer_callback_query failed after cache send");
+        }
         return Ok(());
     }
 
     // Cache miss: hand the download to the worker, deduped by the request key.
     let key = request.key.as_str();
+    let job_id = state.new_selection_id();
     match state
         .db
         .enqueue_job(
-            &state.new_selection_id(),
+            &job_id,
             user_id,
             "track",
             serde_json::json!({
                 "key": key,
                 "chat_id": chat.0,
+                "thread_id": thread_id.map(|t| t.0.0),
                 "request": &request,
             }),
         )
         .await
     {
         Ok(true) => {
-            let _ = bot
+            info!(
+                user_id,
+                chat_id = chat.0,
+                thread_id = ?thread_id.map(|t| t.0.0),
+                job_id = %job_id,
+                key = %key,
+                "enqueued track download job"
+            );
+            if let Err(error) = bot
                 .answer_callback_query(query.id.clone())
                 .text(i18n::downloading(lang))
-                .await;
+                .await
+            {
+                warn!(%error, job_id = %job_id, "answer_callback_query failed after enqueue");
+            }
         }
         Ok(false) => {
-            let _ = bot
+            info!(
+                user_id,
+                chat_id = chat.0,
+                key = %key,
+                "track download job already running"
+            );
+            if let Err(error) = bot
                 .answer_callback_query(query.id.clone())
                 .text(i18n::job_already_running(lang))
-                .await;
+                .await
+            {
+                warn!(%error, selection_id, "answer_callback_query failed on duplicate job");
+            }
         }
         Err(error) => {
             warn!(%error, selection_id, "could not enqueue track job");
@@ -556,6 +615,7 @@ async fn handle_album_confirm(
             serde_json::json!({
                 "key": dedup_key,
                 "chat_id": chat.0,
+                "thread_id": message.thread_id.map(|t| t.0.0),
                 "card_id": message.id.0,
                 "title": album.title,
                 "album": &album,
@@ -922,6 +982,7 @@ async fn handle_album_zip(
             serde_json::json!({
                 "key": dedup_key,
                 "chat_id": message.chat.id.0,
+                "thread_id": message.thread_id.map(|t| t.0.0),
                 "card_id": message.id.0,
                 "source": source,
                 "id": id,

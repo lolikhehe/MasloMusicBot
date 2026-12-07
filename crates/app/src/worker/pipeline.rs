@@ -14,31 +14,35 @@ use std::time::Duration;
 use storage::Db;
 use storage::db::ClaimedJob;
 use telegram::bot::handlers::{
-    self, deliver_album, deliver_track_inner, edit_html, escape_html, spawn_download_countdown,
+    self, deliver_album_in, deliver_track_inner_in, edit_html, escape_html,
+    spawn_download_countdown,
 };
 use telegram::bot::send;
 use teloxide::prelude::*;
 use teloxide::types::{
-    InlineKeyboardButton, InlineKeyboardMarkup, InputFile, MessageId, ParseMode,
+    InlineKeyboardButton, InlineKeyboardMarkup, InputFile, MessageId, ParseMode, ThreadId,
 };
 use tokio::time::MissedTickBehavior;
-use tracing::warn;
+use tracing::{info, warn};
 
 pub enum JobSpec {
     Track {
         request: TrackRequest,
         chat_id: i64,
+        thread_id: Option<i32>,
         silent: bool,
     },
     Album {
         album: Album,
         chat_id: i64,
+        thread_id: Option<i32>,
         card_id: i32,
     },
     Zip {
         source: String,
         id: String,
         chat_id: i64,
+        thread_id: Option<i32>,
         card_id: i32,
     },
 }
@@ -46,6 +50,8 @@ pub enum JobSpec {
 #[derive(Deserialize)]
 struct TrackPayload {
     chat_id: i64,
+    #[serde(default)]
+    thread_id: Option<i32>,
     request: TrackRequest,
     #[serde(default)]
     silent: bool,
@@ -54,6 +60,8 @@ struct TrackPayload {
 #[derive(Deserialize)]
 struct AlbumPayload {
     chat_id: i64,
+    #[serde(default)]
+    thread_id: Option<i32>,
     card_id: i32,
     album: Album,
 }
@@ -61,6 +69,8 @@ struct AlbumPayload {
 #[derive(Deserialize)]
 struct ZipPayload {
     chat_id: i64,
+    #[serde(default)]
+    thread_id: Option<i32>,
     card_id: i32,
     source: String,
     id: String,
@@ -76,6 +86,7 @@ pub fn decode_claimed(job: &ClaimedJob) -> anyhow::Result<JobSpec> {
             Ok(JobSpec::Track {
                 request: parsed.request,
                 chat_id: parsed.chat_id,
+                thread_id: parsed.thread_id,
                 silent: parsed.silent,
             })
         }
@@ -84,6 +95,7 @@ pub fn decode_claimed(job: &ClaimedJob) -> anyhow::Result<JobSpec> {
             Ok(JobSpec::Album {
                 album: parsed.album,
                 chat_id: parsed.chat_id,
+                thread_id: parsed.thread_id,
                 card_id: parsed.card_id,
             })
         }
@@ -93,6 +105,7 @@ pub fn decode_claimed(job: &ClaimedJob) -> anyhow::Result<JobSpec> {
                 source: parsed.source,
                 id: parsed.id,
                 chat_id: parsed.chat_id,
+                thread_id: parsed.thread_id,
                 card_id: parsed.card_id,
             })
         }
@@ -163,19 +176,53 @@ pub async fn execute(ws: WorkerState, job: ClaimedJob) -> anyhow::Result<()> {
         JobSpec::Track {
             request,
             chat_id,
+            thread_id,
             silent,
-        } => execute_track(&ws, &guard, request, chat_id, silent).await,
+        } => {
+            execute_track(
+                &ws,
+                &guard,
+                request,
+                chat_id,
+                thread_id.map(|id| ThreadId(MessageId(id))),
+                silent,
+            )
+            .await
+        }
         JobSpec::Album {
             album,
             chat_id,
+            thread_id,
             card_id,
-        } => execute_album(&ws, &guard, album, chat_id, card_id).await,
+        } => {
+            execute_album(
+                &ws,
+                &guard,
+                album,
+                chat_id,
+                thread_id.map(|id| ThreadId(MessageId(id))),
+                card_id,
+            )
+            .await
+        }
         JobSpec::Zip {
             source,
             id,
             chat_id,
+            thread_id,
             card_id,
-        } => execute_zip(&ws, &guard, source, id, chat_id, card_id).await,
+        } => {
+            execute_zip(
+                &ws,
+                &guard,
+                source,
+                id,
+                chat_id,
+                thread_id.map(|id| ThreadId(MessageId(id))),
+                card_id,
+            )
+            .await
+        }
     };
     if let Err(ref error) = outcome {
         guard.finish("failed", Some(&short_error(error))).await;
@@ -198,6 +245,7 @@ async fn execute_track(
     guard: &JobGuard,
     request: TrackRequest,
     chat_id: i64,
+    thread_id: Option<ThreadId>,
     silent: bool,
 ) -> anyhow::Result<()> {
     let db = &ws.app.db;
@@ -215,13 +263,14 @@ async fn execute_track(
     let status = if silent {
         None
     } else {
-        Some(send::send_html(&ws.bot, chat, i18n::downloading(lang)).await?)
+        Some(send::send_html_in(&ws.bot, chat, thread_id, i18n::downloading(lang)).await?)
     };
 
-    let outcome = deliver_track_inner(
+    let outcome = deliver_track_inner_in(
         &ws.app,
         &ws.bot,
         chat,
+        thread_id,
         request,
         guard.user_id,
         &user,
@@ -230,7 +279,14 @@ async fn execute_track(
     .await;
 
     match &outcome {
-        Ok(_) => {
+        Ok(delivery) => {
+            info!(
+                job_id = %guard.id,
+                chat_id,
+                thread_id = ?thread_id.map(|t| t.0.0),
+                delivery = ?delivery,
+                "track job completed"
+            );
             publish_speed(ws, db).await;
             guard.finish("done", None).await;
             if let Some(status) = status {
@@ -262,6 +318,7 @@ async fn execute_album(
     guard: &JobGuard,
     album: Album,
     chat_id: i64,
+    thread_id: Option<ThreadId>,
     card_id: i32,
 ) -> anyhow::Result<()> {
     let db = &ws.app.db;
@@ -271,19 +328,21 @@ async fn execute_album(
     };
     let lang = user.lang;
     let chat = ChatId(chat_id);
-    let status = send::send_html(
+    let status = send::send_html_in(
         &ws.bot,
         chat,
+        thread_id,
         i18n::album_started(lang, &album.title, album.tracks.len()),
     )
     .await?;
     // Stop the source card from being a second tap target (the row is the dedup).
     strip_card_buttons(&ws.bot, chat, card_id).await;
 
-    let result = deliver_album(
+    let result = deliver_album_in(
         &ws.app,
         &ws.bot,
         chat,
+        thread_id,
         status.id,
         guard.user_id,
         &user,
@@ -367,6 +426,7 @@ async fn execute_zip(
     source: String,
     id: String,
     chat_id: i64,
+    thread_id: Option<ThreadId>,
     card_id: i32,
 ) -> anyhow::Result<()> {
     let db = &ws.app.db;
@@ -380,7 +440,8 @@ async fn execute_zip(
     let chat = ChatId(chat_id);
     strip_card_buttons(&ws.bot, chat, card_id).await;
 
-    let status = match send::send_html(&ws.bot, chat, i18n::album_packing(lang)).await {
+    let status = match send::send_html_in(&ws.bot, chat, thread_id, i18n::album_packing(lang)).await
+    {
         Ok(message) => message,
         Err(error) => {
             let safe_error = short_error(&error);
@@ -550,13 +611,15 @@ async fn execute_zip(
                 let filename = format!("{}.zip", handlers::truncate(&safe, 80));
                 let caption = i18n::albums_item(lang, &escape_html(&title), outcome.tracks as u32);
                 let input = InputFile::file(&outcome.path).file_name(filename);
-                match ws
+                let mut doc_req = ws
                     .bot
                     .send_document(chat, input)
                     .caption(caption)
-                    .parse_mode(ParseMode::Html)
-                    .await
-                {
+                    .parse_mode(ParseMode::Html);
+                if let Some(tid) = thread_id {
+                    doc_req = doc_req.message_thread_id(tid);
+                }
+                match doc_req.await {
                     Ok(message) => {
                         ws.app.maybe_track_deletion(
                             guard.user_id,
@@ -602,8 +665,68 @@ async fn execute_zip(
     } else {
         guard.finish("failed", failure.as_deref()).await;
         if let Some(text) = failure {
-            let _ = send::send_html(&ws.bot, chat, text).await;
+            let _ = send::send_html_in(&ws.bot, chat, thread_id, text).await;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::domain::{DownloadTarget, TrackKey};
+
+    fn sample_track_request() -> TrackRequest {
+        TrackRequest {
+            key: TrackKey::new("youtube:thread_test"),
+            provider: Provider::YouTube,
+            source_url: Some("https://youtu.be/thread_test".to_owned()),
+            meta: None,
+            target: DownloadTarget::Url("https://youtu.be/thread_test".to_owned()),
+        }
+    }
+
+    #[test]
+    fn decode_claimed_track_supports_optional_thread_id() {
+        let req = sample_track_request();
+        let with_thread = ClaimedJob {
+            id: "j1".to_owned(),
+            user_id: 42,
+            kind: "track".to_owned(),
+            payload: serde_json::json!({
+                "key": "youtube:thread_test",
+                "chat_id": -100123456,
+                "thread_id": 777,
+                "request": &req,
+            }),
+        };
+        match decode_claimed(&with_thread).expect("decode with thread_id") {
+            JobSpec::Track {
+                chat_id,
+                thread_id,
+                silent,
+                ..
+            } => {
+                assert_eq!(chat_id, -100123456);
+                assert_eq!(thread_id, Some(777));
+                assert!(!silent);
+            }
+            _ => panic!("expected Track job spec"),
+        }
+
+        let legacy_without_thread = ClaimedJob {
+            id: "j2".to_owned(),
+            user_id: 42,
+            kind: "track".to_owned(),
+            payload: serde_json::json!({
+                "key": "youtube:thread_test",
+                "chat_id": -100123456,
+                "request": &req,
+            }),
+        };
+        match decode_claimed(&legacy_without_thread).expect("decode legacy without thread_id") {
+            JobSpec::Track { thread_id, .. } => assert_eq!(thread_id, None),
+            _ => panic!("expected Track job spec"),
+        }
+    }
 }

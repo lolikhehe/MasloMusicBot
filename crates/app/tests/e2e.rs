@@ -921,6 +921,100 @@ async fn channel_post_delivers_music_link_silently() {
     );
 }
 
+#[tokio::test]
+async fn discussion_thread_preserves_message_thread_id() {
+    let bot = spawn_bot().await;
+    let db = Db::connect(&database_url()).await.expect("db");
+
+    let group_id = -100_800_000_000 - (std::process::id() as i64 % 100_000);
+    let thread_id = 777i64;
+    let user_id = 9_700i64;
+
+    let key = common_domain::TrackKey::new("youtube:e2e-thread-track");
+    let track = common_domain_track(&key);
+    db.put_track(&track, 192, Some(1_234_567), None, None)
+        .await
+        .expect("put cached track");
+    let request = common_domain::TrackRequest {
+        key: key.clone(),
+        provider: common_domain::Provider::YouTube,
+        source_url: None,
+        meta: Some(common_domain::TrackMeta {
+            title: "Thread Track".into(),
+            performer: Some("Thread Artist".into()),
+            ..Default::default()
+        }),
+        target: common_domain::DownloadTarget::Search("Thread Artist Thread Track".into()),
+    };
+    db.put_selection(
+        "thread-sel",
+        "track",
+        user_id,
+        serde_json::to_value(&request).expect("json"),
+        Duration::from_secs(60),
+    )
+    .await
+    .expect("selection");
+
+    let before_msgs = messages(&bot.api).len();
+    let before_audios = bot.api.shared.audios.lock().expect("audios").len();
+    {
+        let mut updates = bot.api.shared.updates.lock().expect("updates");
+        updates.push_back(serde_json::json!({
+            "update_id": 9_701,
+            "message": {
+                "message_id": 9_701,
+                "message_thread_id": thread_id,
+                "date": 1_700_000_000u64,
+                "chat": {"id": group_id, "type": "supergroup", "title": "Channel Discussion"},
+                "from": {"id": user_id, "is_bot": false, "first_name": "Tester", "language_code": "en"},
+                "text": "/settings"
+            }
+        }));
+        updates.push_back(serde_json::json!({
+            "update_id": 9_702,
+            "callback_query": {
+                "id": "cb-thread-sel",
+                "from": {"id": user_id, "is_bot": false, "first_name": "Tester", "language_code": "en"},
+                "chat_instance": "ci-thread-sel",
+                "data": "q:thread-sel",
+                "message": {
+                    "message_id": 9_700,
+                    "message_thread_id": thread_id,
+                    "date": 1_700_000_000u64,
+                    "chat": {"id": group_id, "type": "supergroup", "title": "Channel Discussion"},
+                    "text": "Results"
+                }
+            }
+        }));
+    }
+
+    wait_until(10_000, || async {
+        messages(&bot.api).len() > before_msgs
+            && bot.api.shared.audios.lock().expect("audios").len() > before_audios
+    })
+    .await
+    .expect("discussion thread /settings and q: callback did not deliver");
+
+    let sent_msg = &messages(&bot.api)[before_msgs];
+    assert_eq!(
+        sent_msg["message_thread_id"].as_i64(),
+        Some(thread_id),
+        "expected /settings to preserve message_thread_id: {sent_msg:?}"
+    );
+    let sent_audio = &bot.api.shared.audios.lock().expect("audios")[before_audios];
+    let audio_has_thread = sent_audio["message_thread_id"].as_i64() == Some(thread_id)
+        || sent_audio["raw"].as_str().is_some_and(|raw| {
+            raw.contains(&format!(
+                "name=\"message_thread_id\"\r\n\r\n{thread_id}\r\n"
+            ))
+        });
+    assert!(
+        audio_has_thread,
+        "expected q: track delivery to preserve message_thread_id={thread_id}: {sent_audio:?}"
+    );
+}
+
 // Re-export so the helper above can use the public domain path explicitly.
 mod common_domain {
     pub use common::domain::*;

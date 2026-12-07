@@ -4,7 +4,9 @@ use common::domain::CachedTrack;
 use downloader::PreparedAudio;
 use std::future::IntoFuture;
 use teloxide::prelude::*;
-use teloxide::types::{FileId, InlineKeyboardMarkup, InputFile, Message, MessageId, ParseMode};
+use teloxide::types::{
+    ChatAction, FileId, InlineKeyboardMarkup, InputFile, Message, MessageId, ParseMode, ThreadId,
+};
 use teloxide::{ApiError, RequestError};
 use tracing::debug;
 
@@ -36,15 +38,37 @@ fn is_fatal_chat_error(error: &RequestError) -> bool {
     )
 }
 
+pub async fn send_typing(bot: &Bot, chat: ChatId, thread_id: Option<ThreadId>) {
+    let mut request = bot.send_chat_action(chat, ChatAction::Typing);
+    if let Some(tid) = thread_id {
+        request = request.message_thread_id(tid);
+    }
+    let _ = request.await;
+}
+
 pub async fn send_html(
     bot: &Bot,
     chat: ChatId,
     text: impl Into<String>,
 ) -> Result<Message, teloxide::RequestError> {
+    send_html_in(bot, chat, None, text).await
+}
+
+pub async fn send_html_in(
+    bot: &Bot,
+    chat: ChatId,
+    thread_id: Option<ThreadId>,
+    text: impl Into<String>,
+) -> Result<Message, teloxide::RequestError> {
     let text = text.into();
     with_retry_after(|| {
-        bot.send_message(chat, text.clone())
-            .parse_mode(ParseMode::Html)
+        let mut request = bot
+            .send_message(chat, text.clone())
+            .parse_mode(ParseMode::Html);
+        if let Some(tid) = thread_id {
+            request = request.message_thread_id(tid);
+        }
+        request
     })
     .await
 }
@@ -52,6 +76,17 @@ pub async fn send_html(
 pub async fn send_cached(
     bot: &Bot,
     chat: ChatId,
+    track: &CachedTrack,
+    caption: Option<String>,
+    markup: Option<InlineKeyboardMarkup>,
+) -> Result<MessageId, teloxide::RequestError> {
+    send_cached_in(bot, chat, None, track, caption, markup).await
+}
+
+pub async fn send_cached_in(
+    bot: &Bot,
+    chat: ChatId,
+    thread_id: Option<ThreadId>,
     track: &CachedTrack,
     caption: Option<String>,
     markup: Option<InlineKeyboardMarkup>,
@@ -71,6 +106,9 @@ pub async fn send_cached(
             let mut request = bot
                 .copy_message(chat, ChatId(from_chat_id), MessageId(message_id))
                 .caption(copy_caption.clone());
+            if let Some(tid) = thread_id {
+                request = request.message_thread_id(tid);
+            }
             if let Some(markup) = &copy_markup {
                 request = request.reply_markup(markup.clone());
             }
@@ -95,6 +133,9 @@ pub async fn send_cached(
         let mut request = bot
             .send_audio(chat, InputFile::file_id(FileId(track.file_id.clone())))
             .title(title.clone());
+        if let Some(tid) = thread_id {
+            request = request.message_thread_id(tid);
+        }
         if let Some(performer) = performer.as_deref() {
             request = request.performer(performer.to_owned());
         }
@@ -120,6 +161,17 @@ pub async fn send_prepared(
     caption: Option<String>,
     markup: Option<InlineKeyboardMarkup>,
 ) -> Result<Message, teloxide::RequestError> {
+    send_prepared_in(bot, chat, None, prepared, caption, markup).await
+}
+
+pub async fn send_prepared_in(
+    bot: &Bot,
+    chat: ChatId,
+    thread_id: Option<ThreadId>,
+    prepared: &PreparedAudio,
+    caption: Option<String>,
+    markup: Option<InlineKeyboardMarkup>,
+) -> Result<Message, teloxide::RequestError> {
     let title = truncate(prepared.meta.stripped_title(), 128);
     let performer = prepared.meta.performer.as_deref().map(|p| truncate(p, 128));
     let duration = prepared.meta.duration_secs;
@@ -129,6 +181,9 @@ pub async fn send_prepared(
     with_retry_after(|| {
         let input = InputFile::file(prepared.audio_path.clone()).file_name(prepared.file_name());
         let mut request = bot.send_audio(chat, input).title(title.clone());
+        if let Some(tid) = thread_id {
+            request = request.message_thread_id(tid);
+        }
         if let Some(performer) = performer.as_deref() {
             request = request.performer(performer.to_owned());
         }

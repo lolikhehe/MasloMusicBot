@@ -474,10 +474,14 @@ pub async fn handle_command(
         }
         Command::Settings => {
             let (body, markup) = crate::bot::callbacks::main_settings_view(state, &user_record);
-            bot.send_message(msg.chat.id, body)
+            let mut request = bot
+                .send_message(msg.chat.id, body)
                 .parse_mode(ParseMode::Html)
-                .reply_markup(markup)
-                .await?;
+                .reply_markup(markup);
+            if let Some(tid) = msg.thread_id {
+                request = request.message_thread_id(tid);
+            }
+            request.await?;
         }
         Command::Stats => {
             if !is_admin {
@@ -1273,21 +1277,32 @@ pub async fn handle_command(
                 send_plain(bot, msg.chat.id, i18n::album_search_usage(lang)).await?;
                 return Ok(());
             };
-            let progress = bot
-                .send_message(msg.chat.id, i18n::album_searching(lang))
-                .await?;
-            let candidates = match state.manager.search_albums(query, 6).await {
+            let (_, candidates_res) = tokio::join!(
+                crate::bot::send::send_typing(bot, msg.chat.id, msg.thread_id),
+                state.manager.search_albums(query, 6),
+            );
+            let candidates = match candidates_res {
                 Ok(candidates) => candidates,
                 Err(error) => {
-                    let _ = bot.delete_message(msg.chat.id, progress.id).await;
                     warn!(%error, "/alb catalog search failed");
-                    send_plain(bot, msg.chat.id, i18n::error(lang, &error)).await?;
+                    crate::bot::send::send_html_in(
+                        bot,
+                        msg.chat.id,
+                        msg.thread_id,
+                        i18n::error(lang, &error),
+                    )
+                    .await?;
                     return Ok(());
                 }
             };
             if candidates.is_empty() {
-                bot.edit_message_text(msg.chat.id, progress.id, i18n::no_albums_found(lang))
-                    .await?;
+                crate::bot::send::send_html_in(
+                    bot,
+                    msg.chat.id,
+                    msg.thread_id,
+                    i18n::no_albums_found(lang),
+                )
+                .await?;
                 return Ok(());
             }
             let mut rows = Vec::with_capacity(candidates.len());
@@ -1305,28 +1320,20 @@ pub async fn handle_command(
                 .iter()
                 .map(|(id, album)| (id.clone(), album))
                 .collect();
-            if let Err(error) = state
+            state
                 .put_selections(crate::state::selection::ALBUM_REF, user_id, &selection_refs)
-                .await
-            {
-                let _ = bot.delete_message(msg.chat.id, progress.id).await;
-                return Err(error.into());
-            }
+                .await?;
             let keyboard = InlineKeyboardMarkup::new(rows);
             let header =
                 i18n::album_search_results(lang, &crate::bot::handlers::escape_html(query));
-            let edited = bot
-                .edit_message_text(msg.chat.id, progress.id, header.clone())
+            let mut request = bot
+                .send_message(msg.chat.id, header)
                 .parse_mode(ParseMode::Html)
-                .reply_markup(keyboard.clone())
-                .await;
-            if edited.is_err() {
-                let _ = bot.delete_message(msg.chat.id, progress.id).await;
-                bot.send_message(msg.chat.id, header)
-                    .parse_mode(ParseMode::Html)
-                    .reply_markup(keyboard)
-                    .await?;
+                .reply_markup(keyboard);
+            if let Some(tid) = msg.thread_id {
+                request = request.message_thread_id(tid);
             }
+            request.await?;
         }
         Command::TrackSearch(query) => {
             let Some(query) = query
@@ -1334,13 +1341,20 @@ pub async fn handle_command(
                 .map(str::trim)
                 .filter(|query| !query.is_empty())
             else {
-                send_plain(bot, msg.chat.id, i18n::track_search_usage(lang)).await?;
+                crate::bot::send::send_html_in(
+                    bot,
+                    msg.chat.id,
+                    msg.thread_id,
+                    i18n::track_search_usage(lang),
+                )
+                .await?;
                 return Ok(());
             };
             if !state.limiter.allow(user_id).await? {
-                send_plain(
+                crate::bot::send::send_html_in(
                     bot,
                     msg.chat.id,
+                    msg.thread_id,
                     i18n::rate_limited(lang, state.config.rate_limit_per_min),
                 )
                 .await?;
@@ -1350,6 +1364,7 @@ pub async fn handle_command(
                 state,
                 bot,
                 msg.chat.id,
+                msg.thread_id,
                 user_id,
                 &user_record,
                 query,

@@ -217,6 +217,12 @@ async fn drain(
         match db.claim_next_job(worker_id).await {
             Ok(Some(job)) => {
                 let id = job.id.clone();
+                info!(
+                    job_id = %id,
+                    kind = %job.kind,
+                    user_id = job.user_id,
+                    "claimed download job"
+                );
                 let ws = state.clone();
                 tasks.spawn(async move {
                     if let Err(error) = crate::pipeline::execute(ws, job).await {
