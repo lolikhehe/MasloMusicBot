@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO feeds (url, title, next_poll_at, added_at)\n               VALUES ($1, $2, $3, $3)\n               ON CONFLICT (url) DO UPDATE SET\n                   enabled = true,\n                   fail_count = CASE WHEN NOT feeds.enabled THEN 0 ELSE feeds.fail_count END,\n                   last_error = CASE WHEN NOT feeds.enabled THEN NULL ELSE feeds.last_error END,\n                   next_poll_at = CASE WHEN NOT feeds.enabled THEN excluded.next_poll_at ELSE feeds.next_poll_at END\n               RETURNING id, (xmax = 0) AS \"created!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "feeds",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "created!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "5437a90eb37c1a542896da47f48a8d1b41c5a66a410731f0bd421e8142b59977"
+}

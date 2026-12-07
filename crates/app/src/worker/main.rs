@@ -5,10 +5,12 @@
 mod guard;
 mod pipeline;
 
-// Reuse the bot's health/metrics listener verbatim; /healthz stays 503 until
-// the worker is about to enter its claim loop.
+// Reuse the bot's health/metrics listener and tmp-only janitor verbatim;
+// /healthz stays 503 until the worker is about to enter its claim loop.
 #[path = "../health.rs"]
 mod health;
+#[path = "../janitor.rs"]
+mod janitor;
 
 use anyhow::Context;
 use common::config::Config;
@@ -50,6 +52,7 @@ async fn async_main() -> anyhow::Result<()> {
     // Runs migrations and the stale-lease requeue — a worker crash must hand
     // its claimed rows back to the queue.
     let db = Db::connect(&config.database_url).await?;
+    janitor::spawn_tmp_only(config.tmp_dir.clone());
     let ready = Arc::new(AtomicBool::new(false));
     if let Some(addr) = config.metrics_addr {
         health::serve(addr, db.clone(), metrics_handle, ready.clone()).await?;
@@ -66,12 +69,13 @@ async fn async_main() -> anyhow::Result<()> {
         external,
     ));
     let bot = make_bot(&config)?;
+    wait_for_bot_api(&config, &bot).await;
     // Delivery never uses the bot username, so a transient getMe failure must
     // not keep the worker from draining the queue.
-    let bot_username = bot
-        .get_me()
+    let bot_username = tokio::time::timeout(Duration::from_secs(5), bot.get_me())
         .await
         .ok()
+        .and_then(|res| res.ok())
         .and_then(|me| me.user.username)
         .unwrap_or_else(|| "music_bot_worker".to_owned());
     let acoustid = config
@@ -83,17 +87,18 @@ async fn async_main() -> anyhow::Result<()> {
     let state = WorkerState { app, bot };
     let worker_id = state.app.worker_id.clone();
 
-    // NOTIFY wakes the worker immediately; the 30s tick is the safety net if a
+    // NOTIFY wakes the worker immediately; the 5s tick is the safety net if a
     // notification is lost or the listener is down.
     let notify = Arc::new(tokio::sync::Notify::new());
-    tokio::spawn(listener_task(config.clone(), notify.clone()));
-    let mut poll = tokio::time::interval(Duration::from_secs(30));
+    let listener_task_handle = tokio::spawn(listener_task(config.clone(), notify.clone()));
+    let mut poll = tokio::time::interval(Duration::from_secs(5));
     poll.tick().await; // consume the immediate first tick
     let mut tasks: JoinSet<()> = JoinSet::new();
+    let shutting_down = Arc::new(AtomicBool::new(false));
 
     info!(%worker_id, "worker ready; waiting for jobs");
     ready.store(true, Ordering::Relaxed);
-    drain(&db, &worker_id, &state, &mut tasks).await;
+    drain(&db, &worker_id, &state, &mut tasks, &shutting_down).await;
 
     let shutdown_future = shutdown::wait_for_shutdown();
     tokio::pin!(shutdown_future);
@@ -101,27 +106,29 @@ async fn async_main() -> anyhow::Result<()> {
         tokio::select! {
             _ = &mut shutdown_future => {
                 info!("shutdown requested; stopping job claims");
+                shutting_down.store(true, Ordering::Release);
                 break;
             }
             _ = notify.notified() => {
-                drain(&db, &worker_id, &state, &mut tasks).await;
+                drain(&db, &worker_id, &state, &mut tasks, &shutting_down).await;
             }
             _ = poll.tick() => {
-                drain(&db, &worker_id, &state, &mut tasks).await;
+                drain(&db, &worker_id, &state, &mut tasks, &shutting_down).await;
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(error) = result {
                     warn!(%error, "in-flight job task panicked");
                 }
-                drain(&db, &worker_id, &state, &mut tasks).await;
+                drain(&db, &worker_id, &state, &mut tasks, &shutting_down).await;
             }
         }
     }
 
-    // Stop claiming, then let in-flight jobs finish within the compose stop
-    // grace (60s). The 55s cap leaves room for the final telemetry flush;
-    // abandoned rows are covered by the lease requeue on the next boot.
+    // Stop claiming, abort the listener, then let in-flight jobs finish within
+    // the compose stop grace (60s). The 55s cap leaves room for requeuing
+    // unfinished rows and the final telemetry flush.
     ready.store(false, Ordering::Relaxed);
+    listener_task_handle.abort();
     let finish = tokio::time::timeout(Duration::from_secs(55), async {
         while tasks.join_next().await.is_some() {}
     });
@@ -129,10 +136,13 @@ async fn async_main() -> anyhow::Result<()> {
         let remaining = tasks.len();
         warn!(
             remaining,
-            "shutdown drain timed out; aborting in-flight jobs"
+            "shutdown drain timed out; aborting and requeuing in-flight jobs"
         );
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+        if let Err(error) = db.requeue_worker_jobs(&worker_id).await {
+            warn!(%error, "could not requeue worker jobs on shutdown timeout");
+        }
     }
     info!("worker stopped");
     Ok(())
@@ -149,6 +159,8 @@ async fn listener_task(config: Arc<Config>, notify: Arc<tokio::sync::Notify>) {
             Ok(mut listener) => {
                 backoff = Duration::from_secs(1);
                 attempts = 0;
+                // Catch any jobs enqueued while the listener was disconnected.
+                notify.notify_one();
                 loop {
                     match listener.recv().await {
                         Ok(_) => notify.notify_one(),
@@ -182,14 +194,23 @@ async fn connect_listener(config: &Config) -> anyhow::Result<PgListener> {
 }
 
 /// Reap finished tasks, then claim up to `DRAIN_CAP` queued rows per pass.
-async fn drain(db: &Db, worker_id: &str, state: &WorkerState, tasks: &mut JoinSet<()>) {
+async fn drain(
+    db: &Db,
+    worker_id: &str,
+    state: &WorkerState,
+    tasks: &mut JoinSet<()>,
+    shutting_down: &AtomicBool,
+) {
     while let Some(result) = tasks.try_join_next() {
         if let Err(error) = result {
             warn!(%error, "in-flight job task panicked");
         }
     }
     loop {
-        // Stop claiming at the cap; the 30s fallback tick drains the remainder.
+        if shutting_down.load(Ordering::Acquire) {
+            break;
+        }
+        // Stop claiming at the cap; the 5s fallback tick drains the remainder.
         if tasks.len() >= state.app.config.worker_drain_cap {
             break;
         }
@@ -241,5 +262,50 @@ fn make_bot(config: &Config) -> anyhow::Result<teloxide::Bot> {
             Ok(bot.set_api_url(parsed))
         }
         None => Ok(bot),
+    }
+}
+
+async fn wait_for_bot_api(config: &Config, bot: &teloxide::Bot) {
+    let Some(url) = &config.telegram_api_url else {
+        return;
+    };
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return;
+    };
+    let Some(host) = parsed.host_str().map(str::to_owned) else {
+        return;
+    };
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let deadline = std::time::Instant::now() + config.bot_api_wait;
+    let mut backoff = Duration::from_millis(250);
+
+    loop {
+        let reachable = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::TcpStream::connect((host.as_str(), port)),
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        if reachable
+            && matches!(
+                tokio::time::timeout(Duration::from_secs(2), bot.get_me()).await,
+                Ok(Ok(_))
+            )
+        {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            warn!(
+                host = %host,
+                port,
+                "Bot API server not ready within {:?}; starting worker anyway",
+                config.bot_api_wait
+            );
+            return;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(2));
     }
 }

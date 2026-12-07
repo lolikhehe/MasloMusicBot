@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE download_jobs SET cancel_requested = true WHERE id = 'rw-2'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "17f16867815117a41a64bfbf46aca656057cfa3f646c699ad142d28d44336850"
+}

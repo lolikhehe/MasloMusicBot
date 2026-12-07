@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO meta (meta_key, meta_value)\n             VALUES ('announced_version', $1)\n             ON CONFLICT (meta_key) DO UPDATE\n             SET meta_value = excluded.meta_value\n             WHERE meta.meta_value IS DISTINCT FROM excluded.meta_value",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d1ce89937da794e4e322f2c55805f762bd8a4d88d3b450939610c16676df435c"
+}

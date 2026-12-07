@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.user_id, s.period, s.next_send_at, s.quiet_start_utc, s.quiet_end_utc,\n                    u.language\n             FROM digest_schedule s\n             JOIN users u ON u.user_id = s.user_id\n             WHERE s.enabled AND s.next_send_at <= $1\n             ORDER BY s.next_send_at ASC\n             LIMIT $2",
+  "query": "SELECT s.user_id, s.period, s.next_send_at, s.quiet_start_utc, s.quiet_end_utc,\n                    u.language\n             FROM digest_schedule s\n             JOIN users u ON u.user_id = s.user_id\n             WHERE s.enabled AND s.next_send_at <= $1 AND u.banned = 0\n             ORDER BY s.next_send_at ASC\n             LIMIT $2",
   "describe": {
     "columns": [
       {
@@ -85,5 +85,5 @@
       false
     ]
   },
-  "hash": "cbfcc1182f0defdbc7844a6241c9c549970d780558eaee07b9c6f430f1e434aa"
+  "hash": "a89b9d896639ada0182a2d6257bdf40475b793ebde71b0c808e980cf7b993e20"
 }

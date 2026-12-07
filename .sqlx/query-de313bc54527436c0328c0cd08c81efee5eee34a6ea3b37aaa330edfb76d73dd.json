@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE download_jobs\n             SET status = 'downloading', claimed_by = $1, updated_at = $2\n             WHERE id = (\n                 SELECT id FROM download_jobs\n                 WHERE status = 'queued'\n                 ORDER BY created_at\n                 FOR UPDATE SKIP LOCKED\n                 LIMIT 1\n             )\n             RETURNING id, user_id, kind, payload",
+  "query": "UPDATE download_jobs\n             SET status = 'downloading', claimed_by = $1, updated_at = $2\n             WHERE id = (\n                 SELECT id FROM download_jobs\n                 WHERE status = 'queued' AND NOT cancel_requested\n                 ORDER BY created_at\n                 FOR UPDATE SKIP LOCKED\n                 LIMIT 1\n             )\n             RETURNING id, user_id, kind, payload",
   "describe": {
     "columns": [
       {
@@ -61,5 +61,5 @@
       false
     ]
   },
-  "hash": "2acc8b11ff99615a98314c0181275eac8d655ab008019a5fc6eca5e6e651b03d"
+  "hash": "de313bc54527436c0328c0cd08c81efee5eee34a6ea3b37aaa330edfb76d73dd"
 }

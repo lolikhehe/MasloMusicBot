@@ -82,11 +82,23 @@ fn flatten_cover(decoded: image::DynamicImage) -> RgbImage {
     rgb
 }
 
+fn decode_image_bounded(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 /// Shrink an oversized cover image to `max_side` JPEG bytes right after
 /// download so a 10x10 collage does not hold 100 multi-megabyte raw buffers
 /// in memory while fetching the remaining cells.
 pub fn downscale_cover(bytes: &[u8], max_side: u32) -> Option<Vec<u8>> {
-    let decoded = image::load_from_memory(bytes).ok()?;
+    let decoded = decode_image_bounded(bytes)?;
     let resized = if decoded.width() > max_side || decoded.height() > max_side {
         decoded.resize(max_side, max_side, FilterType::Triangle)
     } else {
@@ -126,6 +138,7 @@ fn draw(
     let mut cursor = x;
     for ch in text.chars() {
         let mut glyph = scaled.scaled_glyph(ch);
+        let advance = scaled.h_advance(glyph.id);
         glyph.position = point(cursor, baseline);
         if let Some(outline) = font.outline_glyph(glyph) {
             // draw() yields coordinates relative to the glyph's pixel bounds,
@@ -151,7 +164,7 @@ fn draw(
                 }
             });
         }
-        cursor += scaled.h_advance(font.glyph_id(ch));
+        cursor += advance;
     }
 }
 
@@ -259,19 +272,28 @@ fn wrap(
     if !current.is_empty() {
         lines.push(current);
     }
+    let mut dropped_lines = false;
     if lines.len() > max_lines {
         lines.truncate(max_lines);
+        dropped_lines = true;
     }
     if let Some(last) = lines.last_mut() {
-        // Only mark the line when characters were actually dropped; adding the
-        // ellipsis unconditionally put "…" after every short label too.
-        let mut truncated = false;
-        while measure(last, size, font) > max_width && !last.is_empty() {
-            last.pop();
+        // Only mark the line when characters/lines were actually dropped; adding
+        // the ellipsis unconditionally put "…" after every short label too.
+        let mut truncated = dropped_lines;
+        if !truncated && measure(last, size, font) > max_width {
             truncated = true;
         }
-        if truncated && !last.is_empty() {
-            last.push('…');
+        if truncated {
+            let ellipsis_w = measure("…", size, font);
+            while !last.is_empty() && measure(last, size, font) + ellipsis_w > max_width {
+                last.pop();
+            }
+            if !last.is_empty() {
+                last.push('…');
+            } else {
+                *last = "…".to_owned();
+            }
         }
     }
     lines
@@ -324,7 +346,7 @@ pub fn render(title: &str, items: &[CollageItem], grid: u8, out: &Path) -> Resul
             covers.entry(pointer).or_insert_with(|| {
                 item.cover
                     .as_deref()
-                    .and_then(|bytes| image::load_from_memory(bytes).ok())
+                    .and_then(decode_image_bounded)
                     // Triangle is several times cheaper than Lanczos3 at this
                     // scale; the 202 px cell makes the difference invisible.
                     .map(|decoded| {
@@ -408,9 +430,15 @@ pub fn render_bars(
     const PADDING_BOTTOM: u32 = 56;
     const LABEL_FONT: f32 = 22.0;
     const COUNT_FONT: f32 = 18.0;
+    const MAX_CANVAS_H: u32 = 8192;
+    let row_h: u32 = if items.len() > 12 { 44 } else { 54 };
+    let max_rows = ((MAX_CANVAS_H - HEADER_H - PADDING_BOTTOM) / row_h) as usize;
+    let items = &items[..items.len().min(max_rows)];
     let rows = items.len() as u32;
-    let row_h: u32 = if rows > 12 { 44 } else { 54 };
-    let height = HEADER_H + rows * row_h + PADDING_BOTTOM;
+    let height = HEADER_H
+        .saturating_add(rows.saturating_mul(row_h))
+        .saturating_add(PADDING_BOTTOM)
+        .min(MAX_CANVAS_H);
     // Label column fits the longest label; absurdly long ones truncate.
     let longest = items
         .iter()
@@ -460,7 +488,11 @@ pub fn render_bars(
 
         let bar_thickness = row_h - 24;
         let bar_top = row_top + (row_h - bar_thickness) / 2;
-        let bar_len = ((plot_width as u64 * item.value / max_value).max(6)) as u32;
+        let bar_len = u32::try_from(
+            u128::from(plot_width).saturating_mul(u128::from(item.value)) / u128::from(max_value),
+        )
+        .unwrap_or(plot_width)
+        .max(6);
         fill_rect(
             &mut canvas,
             plot_left,
@@ -595,12 +627,14 @@ pub fn render_lines(
     }
     let font = font();
     const WIDTH: u32 = 1_200;
-    const HEIGHT: u32 = 720;
+    const BASE_HEIGHT: u32 = 720;
     const PLOT_TOP: u32 = 140;
     const PLOT_BOTTOM: u32 = 580;
     const PLOT_LEFT: u32 = 96;
     const PLOT_RIGHT: u32 = 1_150;
-    let mut canvas = RgbImage::from_pixel(WIDTH, HEIGHT, BACKGROUND);
+    let legend_rows = series.len().div_ceil(2) as u32;
+    let height = (636 + legend_rows * 26 + 36).max(BASE_HEIGHT);
+    let mut canvas = RgbImage::from_pixel(WIDTH, height, BACKGROUND);
 
     draw(&mut canvas, title, MARGIN as f32, 48.0, 30.0, TEXT, font);
     draw(
@@ -645,13 +679,13 @@ pub fn render_lines(
     );
 
     let count = labels.len();
-    let slot = (PLOT_RIGHT - PLOT_LEFT) / count as u32;
+    let slot = (PLOT_RIGHT - PLOT_LEFT) as f32 / count as f32;
     let skip = if count > 12 { count.div_ceil(12) } else { 1 };
     for (index, label) in labels.iter().enumerate() {
         if index % skip != 0 && index + 1 != count {
             continue;
         }
-        let center = PLOT_LEFT as f32 + slot as f32 * index as f32 + slot as f32 / 2.0;
+        let center = PLOT_LEFT as f32 + slot * index as f32 + slot / 2.0;
         draw_centered(
             &mut canvas,
             label,
@@ -668,11 +702,20 @@ pub fn render_lines(
         let mut previous: Option<(i32, i32)> = None;
         for index in 0..count {
             let value = line.values.get(index).copied().unwrap_or(0);
-            let center = PLOT_LEFT as f32 + slot as f32 * index as f32 + slot as f32 / 2.0;
+            let center = PLOT_LEFT as f32 + slot * index as f32 + slot / 2.0;
             let y = PLOT_BOTTOM - ((PLOT_BOTTOM - PLOT_TOP) as u64 * value / max_value) as u32;
             let point = (center as i32, y as i32);
             if let Some((x0, y0)) = previous {
                 draw_segment(&mut canvas, x0, y0, point.0, point.1, color);
+            } else if count == 1 {
+                fill_rect(
+                    &mut canvas,
+                    point.0.saturating_sub(2).max(0) as u32,
+                    point.1.saturating_sub(2).max(0) as u32,
+                    5,
+                    5,
+                    color,
+                );
             }
             previous = Some(point);
         }
@@ -709,7 +752,7 @@ pub fn render_lines(
         &mut canvas,
         "MasloMusicBot · genre dynamics",
         MARGIN as f32,
-        HEIGHT as f32 - 12.0,
+        height as f32 - 12.0,
         12.0,
         MUTED,
         font,

@@ -549,7 +549,7 @@ async fn convert_normalize_and_group_mode_gate() {
                 "message_id": update_id,
                 "date": 1_700_000_000u64,
                 "chat": {"id": group_id, "type": "group", "title": "Test group"},
-                "from": {"id": 901, "is_bot": false, "first_name": "Tester", "language_code": "en"},
+                "from": {"id": 903, "is_bot": false, "first_name": "Tester", "language_code": "en"},
                 "text": text
             }
         })
@@ -591,13 +591,31 @@ async fn convert_normalize_and_group_mode_gate() {
         .unwrap_or("")
         .to_owned();
     assert!(
-        last.contains("private chat") || last.contains("приватному"),
-        "disabled group must be rejected: {last}"
+        last.contains("/groupmode on")
+            && (last.contains("disabled in this group") || last.contains("вимкнений у цій групі")),
+        "disabled group must explain how to enable without misleading private-only claim: {last}"
     );
 
-    db.set_chat_enabled(group_id, true, 901)
+    let before = messages(&bot.api).len();
+    bot.api
+        .shared
+        .updates
+        .lock()
+        .expect("updates")
+        .push_back(serde_json::json!({
+            "update_id": 920,
+            "message": {
+                "message_id": 920,
+                "date": 1_700_000_000u64,
+                "chat": {"id": group_id, "type": "group", "title": "Test group"},
+                "sender_chat": {"id": group_id, "type": "group", "title": "Test group"},
+                "from": {"id": 1_087_968_824, "is_bot": true, "first_name": "Group", "username": "GroupAnonymousBot"},
+                "text": "/groupmode on"
+            }
+        }));
+    wait_until(10_000, || async { messages(&bot.api).len() > before })
         .await
-        .expect("enable group");
+        .expect("anonymous admin /groupmode on was not answered");
     let before = messages(&bot.api).len();
     {
         let mut updates = bot.api.shared.updates.lock().expect("updates");
@@ -828,6 +846,75 @@ async fn worker_down_jobs_queue_up() {
     assert!(
         !calls.iter().any(|call| call == "sendaudio"),
         "no sendaudio should happen while the worker is down: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn my_chat_member_sends_group_welcome_when_disabled_and_silent_when_enabled() {
+    let bot = spawn_bot().await;
+    let db = Db::connect(&database_url()).await.expect("db");
+
+    let my_chat_member_update = |update_id: u64,
+                                 chat_id: i64,
+                                 old_status: &str,
+                                 new_status: &str| {
+        serde_json::json!({
+            "update_id": update_id,
+            "my_chat_member": {
+                "chat": {"id": chat_id, "type": "group", "title": "Welcome group"},
+                "from": {"id": 902, "is_bot": false, "first_name": "Tester", "language_code": "en"},
+                "date": 1_700_000_000u64,
+                "old_chat_member": {
+                    "status": old_status,
+                    "user": {"id": 999, "is_bot": true, "first_name": "Mock", "username": "MockMusicBot"}
+                },
+                "new_chat_member": {
+                    "status": new_status,
+                    "user": {"id": 999, "is_bot": true, "first_name": "Mock", "username": "MockMusicBot"}
+                }
+            }
+        })
+    };
+
+    let disabled_group = -70_000_000 - (std::process::id() as i64 % 100_000);
+    let enabled_group = disabled_group - 1;
+    db.set_chat_enabled(enabled_group, true, 902)
+        .await
+        .expect("enable group");
+
+    let before = messages(&bot.api).len();
+    {
+        let mut updates = bot.api.shared.updates.lock().expect("updates");
+        updates.push_back(my_chat_member_update(
+            9_500,
+            enabled_group,
+            "left",
+            "member",
+        ));
+        updates.push_back(my_chat_member_update(
+            9_501,
+            disabled_group,
+            "left",
+            "member",
+        ));
+    }
+
+    wait_until(10_000, || async { messages(&bot.api).len() > before })
+        .await
+        .expect("disabled group welcome was not sent");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let sent = messages(&bot.api)[before..].to_vec();
+    assert_eq!(
+        sent.len(),
+        1,
+        "already-enabled group must stay silent on MyChatMember: {sent:?}"
+    );
+    assert_eq!(sent[0]["chat_id"].as_i64(), Some(disabled_group));
+    let welcome = sent[0]["text"].as_str().unwrap_or("");
+    assert!(
+        welcome.contains("/groupmode on") && welcome.contains("disabled by default"),
+        "expected group_added_welcome text, got: {welcome}"
     );
 }
 

@@ -38,6 +38,9 @@ pub struct Db {
 /// one write per active user per five minutes is plenty.
 const LAST_SEEN_INTERVAL_SECS: i64 = 5 * 60;
 
+/// Maximum entries kept in the per-replica `last_seen_at` throttle map.
+const SEEN_HARD_CAP: usize = 32_768;
+
 /// Default lifetime of a callback selection. Matches `AppState::selection_ttl`,
 /// used by the batch writer which has no per-row TTL parameter.
 const SELECTION_TTL_SECS: i64 = 30 * 60;
@@ -149,22 +152,12 @@ impl Db {
         // A replica that crashed mid-download leaves a claimed job behind. Only
         // reclaim stale leases so a booting replica cannot reset a job that
         // another replica is still actively working on.
+        let db = Self::from_pool(pool.clone());
         let now = unix_now();
         // A worker that died after a cancel request cannot settle its own row;
         // do it here so the key is not locked by an active cancelled job.
-        let _ = Self::from_pool(pool.clone())
-            .finalize_cancelled_jobs(now)
-            .await;
-        let _ = sqlx::query!(
-            "UPDATE download_jobs
-             SET status = 'queued', claimed_by = NULL, updated_at = $1
-             WHERE status IN ('downloading', 'uploading') AND cancel_requested = false
-               AND updated_at < $2",
-            now,
-            now - JOB_LEASE_SECS
-        )
-        .execute(pool)
-        .await;
+        let _ = db.finalize_cancelled_jobs(now).await;
+        let _ = db.requeue_stale_jobs().await;
         let _ = sqlx::query!("DELETE FROM search_cache WHERE expires_at < $1", now)
             .execute(pool)
             .await;
@@ -172,6 +165,42 @@ impl Db {
             .execute(pool)
             .await;
         Ok(())
+    }
+
+    /// Reclaim stale active leases whose workers appear dead so queued items
+    /// continue draining.
+    pub async fn requeue_stale_jobs(&self) -> AppResult<u64> {
+        let now = unix_now();
+        let result = sqlx::query!(
+            "UPDATE download_jobs
+             SET status = 'queued', claimed_by = NULL, updated_at = $1
+             WHERE status IN ('downloading', 'uploading') AND cancel_requested = false
+               AND updated_at < $2",
+            now,
+            now - JOB_LEASE_SECS
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
+    }
+
+    /// Hand back any active jobs still owned by `worker` on graceful shutdown
+    /// timeout so another replica can pick them up immediately.
+    pub async fn requeue_worker_jobs(&self, worker: &str) -> AppResult<u64> {
+        let result = sqlx::query!(
+            "UPDATE download_jobs
+             SET status = 'queued', claimed_by = NULL, updated_at = $2
+             WHERE claimed_by = $1
+               AND status IN ('downloading', 'uploading')
+               AND cancel_requested = false",
+            worker,
+            unix_now()
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
     }
 
     /// Settle jobs whose worker died after a cancel request. The grace window
@@ -663,7 +692,6 @@ impl Db {
     /// Write `last_seen_at` at most once per interval per user per replica.
     async fn touch_last_seen(&self, id: i64) {
         const WATERMARK: usize = 8_192;
-        const HARD_CAP: usize = 32_768;
         const PRUNE_COOLDOWN_SECS: i64 = 60;
         let now = unix_now();
         {
@@ -681,7 +709,7 @@ impl Db {
             {
                 return;
             }
-            if seen.len() < HARD_CAP || seen.contains_key(&id) {
+            if seen.len() < SEEN_HARD_CAP || seen.contains_key(&id) {
                 seen.insert(id, now);
             }
         }
@@ -702,7 +730,13 @@ impl Db {
             .seen
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.0.insert(id, now);
+        let (ref mut seen, _) = *guard;
+        if seen.len() >= SEEN_HARD_CAP && !seen.contains_key(&id) {
+            seen.retain(|_, stamp| now.saturating_sub(*stamp) < LAST_SEEN_INTERVAL_SECS);
+        }
+        if seen.len() < SEEN_HARD_CAP || seen.contains_key(&id) {
+            seen.insert(id, now);
+        }
     }
 
     pub async fn set_language(&self, id: i64, lang: Lang) -> AppResult<()> {
@@ -1303,6 +1337,23 @@ impl Db {
         Ok(())
     }
 
+    /// Atomically claim the `announced_version` slot so only one booting replica
+    /// broadcasts release notes for `version`.
+    pub async fn claim_announced_version(&self, version: &str) -> AppResult<bool> {
+        let result = sqlx::query!(
+            "INSERT INTO meta (meta_key, meta_value)
+             VALUES ('announced_version', $1)
+             ON CONFLICT (meta_key) DO UPDATE
+             SET meta_value = excluded.meta_value
+             WHERE meta.meta_value IS DISTINCT FROM excluded.meta_value",
+            version
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
     // ---- Listening history, genre dynamics and digests (v2.5) ------------
 
     /// Append one delivered track to the history. Only metadata is persisted;
@@ -1386,11 +1437,13 @@ impl Db {
                  COUNT(DISTINCT NULLIF(BTRIM(t.album), ''))::BIGINT AS albums,
                  COUNT(DISTINCT NULLIF(BTRIM(l.performer), ''))::BIGINT AS artists
              FROM listens l
-             LEFT JOIN (
-                 SELECT DISTINCT ON (track_key) track_key, album
-                 FROM tracks
-                 ORDER BY track_key, last_used_at DESC
-             ) t ON t.track_key = l.track_key
+             LEFT JOIN LATERAL (
+                 SELECT album
+                 FROM tracks t
+                 WHERE t.track_key = l.track_key
+                 ORDER BY t.last_used_at DESC
+                 LIMIT 1
+             ) t ON true
              WHERE l.user_id = $1",
             user_id
         )
@@ -1424,11 +1477,13 @@ impl Db {
                          COUNT(*)::BIGINT AS playcount,
                          MAX(NULLIF(BTRIM(t.thumbnail_url), '')) AS image_url
                      FROM listens l
-                     LEFT JOIN (
-                         SELECT DISTINCT ON (track_key) track_key, thumbnail_url
-                         FROM tracks
-                         ORDER BY track_key, last_used_at DESC
-                     ) t ON t.track_key = l.track_key
+                     LEFT JOIN LATERAL (
+                         SELECT thumbnail_url
+                         FROM tracks t
+                         WHERE t.track_key = l.track_key
+                         ORDER BY t.last_used_at DESC
+                         LIMIT 1
+                     ) t ON true
                      WHERE l.user_id = $1 AND l.created_at >= $2
                      GROUP BY l.title, NULLIF(BTRIM(COALESCE(l.performer, '')), '')
                      ORDER BY playcount DESC, l.title ASC
@@ -1458,12 +1513,14 @@ impl Db {
                          COUNT(*)::BIGINT AS playcount,
                          MAX(NULLIF(BTRIM(t.thumbnail_url), '')) AS image_url
                      FROM listens l
-                     INNER JOIN (
-                         SELECT DISTINCT ON (track_key) track_key, album, thumbnail_url
-                         FROM tracks
-                         WHERE album IS NOT NULL AND BTRIM(album) <> ''
-                         ORDER BY track_key, last_used_at DESC
-                     ) t ON t.track_key = l.track_key
+                     INNER JOIN LATERAL (
+                         SELECT album, thumbnail_url
+                         FROM tracks t
+                         WHERE t.track_key = l.track_key
+                           AND t.album IS NOT NULL AND BTRIM(t.album) <> ''
+                         ORDER BY t.last_used_at DESC
+                         LIMIT 1
+                     ) t ON true
                      WHERE l.user_id = $1 AND l.created_at >= $2
                      GROUP BY BTRIM(t.album)
                      ORDER BY playcount DESC, BTRIM(t.album) ASC
@@ -1621,7 +1678,7 @@ impl Db {
                     u.language
              FROM digest_schedule s
              JOIN users u ON u.user_id = s.user_id
-             WHERE s.enabled AND s.next_send_at <= $1
+             WHERE s.enabled AND s.next_send_at <= $1 AND u.banned = 0
              ORDER BY s.next_send_at ASC
              LIMIT $2",
             now,
@@ -1675,11 +1732,12 @@ impl Db {
         next_send_at: i64,
     ) -> AppResult<bool> {
         let result = sqlx::query!(
-            "UPDATE digest_schedule SET next_send_at = $3, updated_at = $3
+            "UPDATE digest_schedule SET next_send_at = $3, updated_at = $4
              WHERE user_id = $1 AND enabled = true AND next_send_at = $2",
             user_id,
             expected_next,
-            next_send_at
+            next_send_at,
+            unix_now()
         )
         .execute(&self.pool)
         .await
@@ -1700,17 +1758,55 @@ impl Db {
     }
 
     pub async fn digest_summary(&self, user_id: i64, since: i64) -> AppResult<DigestSummary> {
-        let counts = sqlx::query!(
-            "SELECT COUNT(*) AS listens, COUNT(DISTINCT track_key) AS tracks
-             FROM listens WHERE user_id = $1 AND created_at >= $2",
+        let row = sqlx::query!(
+            r#"WITH user_listens AS (
+                   SELECT track_key, title, performer, genres
+                   FROM listens
+                   WHERE user_id = $1 AND created_at >= $2
+               ),
+               counts AS (
+                   SELECT COUNT(*)::BIGINT AS listens,
+                          COUNT(DISTINCT track_key)::BIGINT AS tracks
+                   FROM user_listens
+               ),
+               top_genres AS (
+                   SELECT g.genre, COUNT(*)::BIGINT AS listens
+                   FROM user_listens l
+                   CROSS JOIN LATERAL jsonb_array_elements_text(l.genres) AS g(genre)
+                   GROUP BY g.genre
+                   ORDER BY listens DESC, g.genre ASC
+                   LIMIT 5
+               ),
+               top_tracks AS (
+                   SELECT title, performer, COUNT(*)::BIGINT AS listens
+                   FROM user_listens
+                   GROUP BY title, performer
+                   ORDER BY listens DESC, title ASC
+                   LIMIT 5
+               )
+               SELECT
+                   c.listens,
+                   c.tracks,
+                   COALESCE(
+                       (SELECT jsonb_agg(jsonb_build_array(genre, listens) ORDER BY listens DESC, genre ASC)
+                        FROM top_genres),
+                       '[]'::jsonb
+                   ) AS "genres!",
+                   COALESCE(
+                       (SELECT jsonb_agg(jsonb_build_array(title, performer, listens) ORDER BY listens DESC, title ASC)
+                        FROM top_tracks),
+                       '[]'::jsonb
+                   ) AS "top_tracks!"
+               FROM counts c"#,
             user_id,
             since
         )
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        let listens = counts.listens.unwrap_or_default();
-        let tracks = counts.tracks.unwrap_or_default();
+
+        let listens = row.listens.unwrap_or_default();
+        let tracks = row.tracks.unwrap_or_default();
         if listens == 0 {
             return Ok(DigestSummary {
                 listens: 0,
@@ -1719,46 +1815,36 @@ impl Db {
                 top_tracks: Vec::new(),
             });
         }
-        let (genre_rows, track_rows) = tokio::try_join!(
-            sqlx::query!(
-                "SELECT g.genre, COUNT(*) AS listens
-                 FROM listens l CROSS JOIN LATERAL jsonb_array_elements_text(l.genres) AS g(genre)
-                 WHERE l.user_id = $1 AND l.created_at >= $2
-                 GROUP BY g.genre
-                 ORDER BY listens DESC, g.genre ASC
-                 LIMIT 5",
-                user_id,
-                since
-            )
-            .fetch_all(&self.pool),
-            sqlx::query!(
-                "SELECT title, performer, COUNT(*) AS listens
-                 FROM listens WHERE user_id = $1 AND created_at >= $2
-                 GROUP BY title, performer
-                 ORDER BY listens DESC, title ASC
-                 LIMIT 5",
-                user_id,
-                since
-            )
-            .fetch_all(&self.pool),
-        )
-        .map_err(db_err)?;
+        let genres = row
+            .genres
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let arr = entry.as_array()?;
+                let genre = arr.first()?.as_str()?.to_owned();
+                let count = arr.get(1)?.as_i64()?;
+                Some((genre, count))
+            })
+            .collect();
+        let top_tracks = row
+            .top_tracks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let arr = entry.as_array()?;
+                let title = arr.first()?.as_str()?.to_owned();
+                let performer = arr.get(1).and_then(|v| v.as_str()).map(str::to_owned);
+                let count = arr.get(2)?.as_i64()?;
+                Some((title, performer, count))
+            })
+            .collect();
         Ok(DigestSummary {
             listens,
             tracks,
-            genres: genre_rows
-                .into_iter()
-                .map(|row| {
-                    (
-                        row.genre.unwrap_or_default(),
-                        row.listens.unwrap_or_default(),
-                    )
-                })
-                .collect(),
-            top_tracks: track_rows
-                .into_iter()
-                .map(|row| (row.title, row.performer, row.listens.unwrap_or_default()))
-                .collect(),
+            genres,
+            top_tracks,
         })
     }
 
@@ -1834,10 +1920,13 @@ impl Db {
         id: &str,
         kind: &str,
     ) -> AppResult<Option<T>> {
+        let now = unix_now();
         let row = sqlx::query!(
-            r#"SELECT payload::text AS "payload!", expires_at FROM selections WHERE id = $1 AND kind = $2"#,
+            r#"SELECT payload::text AS "payload!" FROM selections
+               WHERE id = $1 AND kind = $2 AND expires_at >= $3"#,
             id,
-            kind
+            kind,
+            now
         )
         .fetch_optional(&self.pool)
         .await
@@ -1845,12 +1934,6 @@ impl Db {
         let Some(row) = row else {
             return Ok(None);
         };
-        if row.expires_at < unix_now() {
-            let _ = sqlx::query!("DELETE FROM selections WHERE id = $1", id)
-                .execute(&self.pool)
-                .await;
-            return Ok(None);
-        }
         match serde_json::from_str(&row.payload) {
             Ok(value) => Ok(Some(value)),
             Err(error) => {
@@ -1861,6 +1944,44 @@ impl Db {
                 let _ = sqlx::query!("DELETE FROM selections WHERE id = $1", id)
                     .execute(&self.pool)
                     .await;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Fetch and deserialize a selection only if it belongs to `user_id` and is unexpired.
+    pub async fn get_selection_for_user<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        kind: &str,
+        user_id: i64,
+    ) -> AppResult<Option<T>> {
+        let now = unix_now();
+        let row = sqlx::query!(
+            r#"SELECT payload::text AS "payload!" FROM selections
+               WHERE id = $1 AND kind = $2 AND user_id = $3 AND expires_at >= $4"#,
+            id,
+            kind,
+            user_id,
+            now
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        match serde_json::from_str(&row.payload) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => {
+                warn!(%error, id, kind, user_id, "dropping selection with undecodable payload");
+                let _ = sqlx::query!(
+                    "DELETE FROM selections WHERE id = $1 AND user_id = $2",
+                    id,
+                    user_id
+                )
+                .execute(&self.pool)
+                .await;
                 Ok(None)
             }
         }
@@ -1900,6 +2021,27 @@ impl Db {
                RETURNING payload::text AS "payload!""#,
             id,
             kind,
+            unix_now()
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    /// Atomically consume an unexpired selection only if it belongs to `user_id`.
+    pub async fn consume_selection_for_user(
+        &self,
+        id: &str,
+        kind: &str,
+        user_id: i64,
+    ) -> AppResult<Option<String>> {
+        sqlx::query_scalar!(
+            r#"DELETE FROM selections
+               WHERE id = $1 AND kind = $2 AND user_id = $3 AND expires_at >= $4
+               RETURNING payload::text AS "payload!""#,
+            id,
+            kind,
+            user_id,
             unix_now()
         )
         .fetch_optional(&self.pool)
@@ -1953,7 +2095,7 @@ impl Db {
              SET status = 'downloading', claimed_by = $1, updated_at = $2
              WHERE id = (
                  SELECT id FROM download_jobs
-                 WHERE status = 'queued'
+                 WHERE status = 'queued' AND NOT cancel_requested
                  ORDER BY created_at
                  FOR UPDATE SKIP LOCKED
                  LIMIT 1
@@ -1990,12 +2132,21 @@ impl Db {
         .unwrap_or(false))
     }
 
-    /// Keep an active job's lease alive and move it between download/upload.
-    /// Only the worker that claimed the row may extend its lease.
-    pub async fn touch_job(&self, id: &str, status: &str, claimed_by: &str) -> AppResult<()> {
-        sqlx::query!(
-            "UPDATE download_jobs SET status = $2, updated_at = $4
-             WHERE id = $1 AND claimed_by = $3 AND status IN ('downloading','uploading')",
+    /// Keep an active job's lease alive and optionally move it between
+    /// download/upload. Returns `false` if the row is no longer owned,
+    /// active, or was cancelled.
+    pub async fn touch_job(
+        &self,
+        id: &str,
+        status: Option<&str>,
+        claimed_by: &str,
+    ) -> AppResult<bool> {
+        let result = sqlx::query!(
+            "UPDATE download_jobs
+             SET status = COALESCE($2, status), updated_at = $4
+             WHERE id = $1 AND claimed_by = $3
+               AND status IN ('downloading','uploading')
+               AND NOT cancel_requested",
             id,
             status,
             claimed_by,
@@ -2004,7 +2155,7 @@ impl Db {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
     /// Publish the measured mean download speed for ETA estimates on other
@@ -2051,7 +2202,10 @@ impl Db {
 
     pub async fn request_cancel(&self, id: &str, user_id: i64) -> AppResult<bool> {
         let result = sqlx::query!(
-            "UPDATE download_jobs SET cancel_requested = true, updated_at = $3
+            "UPDATE download_jobs
+             SET status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
+                 cancel_requested = CASE WHEN status = 'queued' THEN false ELSE true END,
+                 updated_at = $3
              WHERE id = $1 AND user_id = $2
                AND status IN ('queued', 'downloading', 'uploading')",
             id,
@@ -2067,7 +2221,10 @@ impl Db {
     /// `/stop`: flag every active job of a user as cancelled in one statement.
     pub async fn cancel_all_jobs_for_user(&self, user_id: i64) -> AppResult<u64> {
         let result = sqlx::query!(
-            "UPDATE download_jobs SET cancel_requested = true, updated_at = $2
+            "UPDATE download_jobs
+             SET status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
+                 cancel_requested = CASE WHEN status = 'queued' THEN false ELSE true END,
+                 updated_at = $2
              WHERE user_id = $1
                AND status IN ('queued', 'downloading', 'uploading')
                AND NOT cancel_requested",
@@ -2175,20 +2332,28 @@ impl Db {
                 FROM listens
                 WHERE user_id = $1 AND created_at >= $2::bigint - 90 * 86400::bigint
             ),
-            candidates AS (
-                SELECT c.b_t AS title_key, c.b_p AS performer_key,
-                       coalesce(sum(c.score), 0.0)::float8 AS score, 1 AS priority
+            cooccur AS (
+                SELECT c.b_t AS title_key, c.b_p AS performer_key, c.score
                 FROM mv_rec_cooccurrence c
                 JOIN seed s ON s.title_key = c.a_t AND s.performer_key = c.a_p
+                UNION ALL
+                SELECT c.a_t AS title_key, c.a_p AS performer_key, c.score
+                FROM mv_rec_cooccurrence c
+                JOIN seed s ON s.title_key = c.b_t AND s.performer_key = c.b_p
+            ),
+            candidates AS (
+                SELECT co.title_key, co.performer_key,
+                       coalesce(sum(co.score), 0.0)::float8 AS score, 1 AS priority
+                FROM cooccur co
                 WHERE NOT EXISTS (
                     SELECT 1 FROM heard h
-                    WHERE h.title_key = c.b_t AND h.performer_key = c.b_p
+                    WHERE h.title_key = co.title_key AND h.performer_key = co.performer_key
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM seed s2
-                    WHERE s2.title_key = c.b_t AND s2.performer_key = c.b_p
+                    WHERE s2.title_key = co.title_key AND s2.performer_key = co.performer_key
                 )
-                GROUP BY c.b_t, c.b_p
+                GROUP BY co.title_key, co.performer_key
                 UNION ALL
                 SELECT st.title_key AS title_key, st.performer_key AS performer_key,
                        st.listeners::float8 AS score, 2 AS priority
@@ -2202,12 +2367,21 @@ impl Db {
                     WHERE s2.title_key = st.title_key AND s2.performer_key = st.performer_key
                 )
             ),
-            ranked AS (
+            deduped AS (
                 SELECT c.*, row_number() OVER (
-                    PARTITION BY priority
-                    ORDER BY score DESC, title_key, performer_key
-                ) AS rn
+                    PARTITION BY title_key, performer_key
+                    ORDER BY priority ASC, score DESC
+                ) AS dup_rn
                 FROM candidates c
+            ),
+            ranked AS (
+                SELECT d.title_key, d.performer_key, d.score, d.priority,
+                       row_number() OVER (
+                           PARTITION BY d.priority
+                           ORDER BY d.score DESC, d.title_key, d.performer_key
+                       ) AS rn
+                FROM deduped d
+                WHERE d.dup_rn = 1
             )
             SELECT coalesce(st.title, '') AS title,
                    coalesce(st.performer, '') AS performer,
@@ -2360,27 +2534,25 @@ impl Db {
         Ok(())
     }
 
-    /// Insert a feed, returning the existing id when the URL is already known.
-    pub async fn insert_feed(&self, url: &str, title: &str, now: i64) -> AppResult<i64> {
-        let inserted = sqlx::query_scalar!(
-            "INSERT INTO feeds (url, title, next_poll_at, added_at)
-             VALUES ($1, $2, $3, $3)
-             ON CONFLICT (url) DO NOTHING
-             RETURNING id",
+    /// Insert a feed or re-enable an existing one, returning `(id, created)`.
+    pub async fn insert_feed(&self, url: &str, title: &str, now: i64) -> AppResult<(i64, bool)> {
+        let row = sqlx::query!(
+            r#"INSERT INTO feeds (url, title, next_poll_at, added_at)
+               VALUES ($1, $2, $3, $3)
+               ON CONFLICT (url) DO UPDATE SET
+                   enabled = true,
+                   fail_count = CASE WHEN NOT feeds.enabled THEN 0 ELSE feeds.fail_count END,
+                   last_error = CASE WHEN NOT feeds.enabled THEN NULL ELSE feeds.last_error END,
+                   next_poll_at = CASE WHEN NOT feeds.enabled THEN excluded.next_poll_at ELSE feeds.next_poll_at END
+               RETURNING id, (xmax = 0) AS "created!""#,
             url,
             title,
             now
         )
-        .fetch_optional(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        if let Some(id) = inserted {
-            return Ok(id);
-        }
-        sqlx::query_scalar!("SELECT id FROM feeds WHERE url = $1", url)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db_err)
+        Ok((row.id, row.created))
     }
 
     pub async fn subscribe(&self, user_id: i64, chat_id: i64, feed_id: i64) -> AppResult<bool> {
@@ -2510,7 +2682,7 @@ impl Db {
         let rows = sqlx::query!(
             "SELECT u.user_id AS user_id, s.chat_id AS chat_id, u.language AS language
              FROM podcast_subs s JOIN users u ON u.user_id = s.user_id
-             WHERE s.feed_id = $1",
+             WHERE s.feed_id = $1 AND u.banned = 0",
             feed_id
         )
         .fetch_all(&self.pool)
@@ -3059,9 +3231,11 @@ mod tests {
         db.finish_job("owner-1", "done", None, "old-worker")
             .await
             .expect("late old finish");
-        db.touch_job("owner-1", "uploading", "old-worker")
-            .await
-            .expect("late old touch");
+        assert!(
+            !db.touch_job("owner-1", Some("uploading"), "old-worker")
+                .await
+                .expect("late old touch")
+        );
         let status: String =
             sqlx::query_scalar!("SELECT status FROM download_jobs WHERE id = 'owner-1'")
                 .fetch_one(&db.pool)
@@ -3880,9 +4054,11 @@ mod tests {
         let db = db(pool).await;
         seed_job(&db, "touch-1", "downloading", 100, 0, "w1").await;
         seed_job(&db, "touch-2", "queued", 100, 0, "w2").await;
-        db.touch_job("touch-1", "uploading", "w1")
-            .await
-            .expect("touch");
+        assert!(
+            db.touch_job("touch-1", Some("uploading"), "w1")
+                .await
+                .expect("touch")
+        );
         let status: String =
             sqlx::query_scalar!("SELECT status FROM download_jobs WHERE id = 'touch-1'")
                 .fetch_one(&db.pool)
@@ -3895,9 +4071,11 @@ mod tests {
                 .await
                 .expect("updated_at");
         assert!(updated > 0, "touch advances updated_at");
-        db.touch_job("touch-2", "downloading", "w2")
-            .await
-            .expect("no-op");
+        assert!(
+            !db.touch_job("touch-2", Some("downloading"), "w2")
+                .await
+                .expect("no-op")
+        );
         let queued: String =
             sqlx::query_scalar!("SELECT status FROM download_jobs WHERE id = 'touch-2'")
                 .fetch_one(&db.pool)
@@ -4022,23 +4200,26 @@ mod tests {
     async fn feeds_due_claim_and_finish(pool: PgPool) {
         let db = db(pool).await;
         let now = unix_now();
-        let due = db
+        let (due, due_created) = db
             .insert_feed("https://a/rss", "A", now - 100)
             .await
             .expect("due feed");
-        let future = db
+        assert!(due_created);
+        let (future, future_created) = db
             .insert_feed("https://b/rss", "B", now + 1000)
             .await
             .expect("future feed");
-        let off = db
+        assert!(future_created);
+        let (off, off_created) = db
             .insert_feed("https://c/rss", "C", now - 100)
             .await
             .expect("off feed");
+        assert!(off_created);
         assert_eq!(
             db.insert_feed("https://a/rss", "A", now)
                 .await
                 .expect("dup feed"),
-            due
+            (due, false)
         );
         db.disable_feed(off).await.expect("disable");
 
@@ -4121,7 +4302,7 @@ mod tests {
         let db = db(pool).await;
         db.ensure_user(41, Lang::En).await.expect("user 41");
         db.ensure_user(42, Lang::Uk).await.expect("user 42");
-        let feed = db
+        let (feed, _) = db
             .insert_feed("https://a/rss", "A", unix_now())
             .await
             .expect("feed");
@@ -4184,11 +4365,11 @@ mod tests {
     async fn delete_orphan_feed_and_cascade(pool: PgPool) {
         let db = db(pool).await;
         let now = unix_now();
-        let kept = db
+        let (kept, _) = db
             .insert_feed("https://kept/rss", "Kept", now)
             .await
             .expect("kept");
-        let orphan = db
+        let (orphan, _) = db
             .insert_feed("https://orphan/rss", "Orphan", now)
             .await
             .expect("orphan");
@@ -4222,6 +4403,288 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(db.count_user_feeds(7).await.expect("subs"), 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn recommendations_bidirectional_and_cross_priority_dedup(pool: PgPool) {
+        let db = db(pool).await;
+        let none = &[] as &[String];
+        // User 101 hears "Zebra" ('zebra' > 'alpha'), so mv_rec_cooccurrence stores
+        // (a_t='alpha', b_t='zebra'). Recommendations must traverse b -> a and dedup
+        // 'alpha' across priority 1 (cooccurrence) and priority 2 (global fallback).
+        db.record_listen(101, "youtube:zebra", "Zebra", Some("Artist Z"), none)
+            .await
+            .expect("101 zebra");
+        for uid in [102, 103] {
+            db.record_listen(uid, "youtube:alpha", "Alpha", Some("Artist A"), none)
+                .await
+                .expect("alpha");
+            db.record_listen(uid, "youtube:zebra", "Zebra", Some("Artist Z"), none)
+                .await
+                .expect("zebra");
+        }
+        db.record_listen(104, "youtube:mid", "Mid", Some("Artist M"), none)
+            .await
+            .expect("mid");
+
+        db.refresh_rec_views().await.expect("refresh");
+
+        let recs = db.recommendations(101, 8).await.expect("recommendations");
+        let keys: Vec<&str> = recs.iter().map(|r| r.track_key.as_str()).collect();
+        assert_eq!(
+            keys.iter().filter(|&&k| k == "youtube:alpha").count(),
+            1,
+            "alpha must appear once after cross-priority dedup: {keys:?}"
+        );
+        let alpha_pos = keys
+            .iter()
+            .position(|&k| k == "youtube:alpha")
+            .expect("alpha recommended");
+        let mid_pos = keys
+            .iter()
+            .position(|&k| k == "youtube:mid")
+            .expect("mid fallback");
+        assert!(
+            alpha_pos < mid_pos,
+            "b->a cooccurrence (priority 1) must rank ahead of fallback (priority 2): {keys:?}"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn request_cancel_cancels_queued_immediately_and_flags_active(pool: PgPool) {
+        let db = db(pool).await;
+        assert!(
+            db.enqueue_job("rc-queued", 7, "track", serde_json::json!({}))
+                .await
+                .expect("enqueue queued")
+        );
+        assert!(
+            db.request_cancel("rc-queued", 7)
+                .await
+                .expect("cancel queued")
+        );
+        let row = sqlx::query!(
+            "SELECT status, cancel_requested FROM download_jobs WHERE id = 'rc-queued'"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("fetch queued");
+        assert_eq!(row.status, "cancelled");
+        assert!(!row.cancel_requested);
+        assert!(
+            db.claim_next_job("w1").await.expect("claim").is_none(),
+            "cancelled queued job must never be claimed"
+        );
+
+        assert!(
+            db.enqueue_job("rc-active", 7, "track", serde_json::json!({}))
+                .await
+                .expect("enqueue active")
+        );
+        let claimed = db
+            .claim_next_job("w1")
+            .await
+            .expect("claim")
+            .expect("active");
+        assert_eq!(claimed.id, "rc-active");
+        assert!(
+            !db.request_cancel("rc-active", 8)
+                .await
+                .expect("wrong user cancel")
+        );
+        assert!(
+            db.request_cancel("rc-active", 7)
+                .await
+                .expect("cancel active")
+        );
+        let active_row = sqlx::query!(
+            "SELECT status, cancel_requested FROM download_jobs WHERE id = 'rc-active'"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("fetch active");
+        assert_eq!(active_row.status, "downloading");
+        assert!(active_row.cancel_requested);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn requeue_worker_jobs_hands_back_only_uncancelled_active_jobs(pool: PgPool) {
+        let db = db(pool).await;
+        seed_job(&db, "rw-1", "downloading", 100, 100, "w1").await;
+        seed_job(&db, "rw-2", "uploading", 100, 100, "w1").await;
+        seed_job(&db, "rw-3", "downloading", 100, 100, "w2").await;
+        seed_job(&db, "rw-4", "done", 100, 100, "w1").await;
+        sqlx::query!("UPDATE download_jobs SET cancel_requested = true WHERE id = 'rw-2'")
+            .execute(&db.pool)
+            .await
+            .expect("flag cancel");
+
+        assert_eq!(db.requeue_worker_jobs("w1").await.expect("requeue"), 1);
+
+        let rw1 = sqlx::query!("SELECT status, claimed_by FROM download_jobs WHERE id = 'rw-1'")
+            .fetch_one(&db.pool)
+            .await
+            .expect("rw1");
+        assert_eq!(rw1.status, "queued");
+        assert!(rw1.claimed_by.is_none());
+
+        let rw2_status: String =
+            sqlx::query_scalar!("SELECT status FROM download_jobs WHERE id = 'rw-2'")
+                .fetch_one(&db.pool)
+                .await
+                .expect("rw2");
+        assert_eq!(rw2_status, "uploading");
+
+        let rw3 = sqlx::query!("SELECT status, claimed_by FROM download_jobs WHERE id = 'rw-3'")
+            .fetch_one(&db.pool)
+            .await
+            .expect("rw3");
+        assert_eq!(rw3.status, "downloading");
+        assert_eq!(rw3.claimed_by.as_deref(), Some("w2"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn selection_for_user_enforces_owner_kind_and_expiry(pool: PgPool) {
+        let db = db(pool).await;
+        db.put_selection(
+            "sel-user",
+            "track",
+            50,
+            serde_json::json!({"v": 1}),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("put");
+        assert!(
+            db.get_selection_for_user::<serde_json::Value>("sel-user", "track", 51)
+                .await
+                .expect("wrong owner")
+                .is_none()
+        );
+        assert!(
+            db.get_selection_for_user::<serde_json::Value>("sel-user", "album", 50)
+                .await
+                .expect("wrong kind")
+                .is_none()
+        );
+        assert_eq!(
+            db.get_selection_for_user::<serde_json::Value>("sel-user", "track", 50)
+                .await
+                .expect("owner")
+                .expect("some")["v"],
+            1
+        );
+        assert!(
+            db.consume_selection_for_user("sel-user", "track", 51)
+                .await
+                .expect("wrong owner consume")
+                .is_none()
+        );
+        assert!(
+            db.consume_selection_for_user("sel-user", "track", 50)
+                .await
+                .expect("owner consume")
+                .is_some()
+        );
+        assert!(
+            db.consume_selection_for_user("sel-user", "track", 50)
+                .await
+                .expect("re-consume")
+                .is_none()
+        );
+
+        db.put_selection(
+            "sel-expired",
+            "track",
+            50,
+            serde_json::json!({"v": 2}),
+            Duration::ZERO,
+        )
+        .await
+        .expect("put expired");
+        sqlx::query!(
+            "UPDATE selections SET expires_at = $1 WHERE id = 'sel-expired'",
+            unix_now() - 1
+        )
+        .execute(&db.pool)
+        .await
+        .expect("backdate expiry");
+        assert!(
+            db.get_selection_for_user::<serde_json::Value>("sel-expired", "track", 50)
+                .await
+                .expect("expired get")
+                .is_none()
+        );
+        assert!(
+            db.consume_selection_for_user("sel-expired", "track", 50)
+                .await
+                .expect("expired consume")
+                .is_none()
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn claim_announced_version_is_cas_per_version(pool: PgPool) {
+        let db = db(pool).await;
+        assert!(
+            db.claim_announced_version("4.2.0")
+                .await
+                .expect("first 4.2.0")
+        );
+        assert!(
+            !db.claim_announced_version("4.2.0")
+                .await
+                .expect("dup 4.2.0")
+        );
+        assert!(
+            db.claim_announced_version("4.2.1")
+                .await
+                .expect("bump 4.2.1")
+        );
+        assert!(
+            !db.claim_announced_version("4.2.1")
+                .await
+                .expect("dup 4.2.1")
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn insert_feed_returns_created_and_reenables_disabled_feed(pool: PgPool) {
+        let db = db(pool).await;
+        let now = unix_now();
+        let (id, created) = db
+            .insert_feed("https://reenable/rss", "Feed", now - 10)
+            .await
+            .expect("create");
+        assert!(created);
+
+        let (id2, created2) = db
+            .insert_feed("https://reenable/rss", "Feed", now)
+            .await
+            .expect("dup");
+        assert_eq!(id2, id);
+        assert!(!created2);
+
+        db.disable_feed(id).await.expect("disable");
+        sqlx::query!(
+            "UPDATE feeds SET fail_count = 3, last_error = 'timeout' WHERE id = $1",
+            id
+        )
+        .execute(&db.pool)
+        .await
+        .expect("seed error");
+
+        let (id3, created3) = db
+            .insert_feed("https://reenable/rss", "Feed", now)
+            .await
+            .expect("reenable");
+        assert_eq!(id3, id);
+        assert!(!created3);
+
+        let due = db.due_feeds(now, 10).await.expect("due");
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, id);
+        assert_eq!(due[0].fail_count, 0);
     }
 
     async fn last_seen(db: &Db, id: i64) -> i64 {

@@ -75,6 +75,42 @@ fn entity_url(msg: &Message) -> Option<String> {
     })
 }
 
+/// Send the group-welcome message when the bot is newly added to a group
+/// where group mode is still disabled.
+pub async fn handle_my_chat_member(
+    state: AppState,
+    bot: Bot,
+    member: teloxide::types::ChatMemberUpdated,
+) -> HandlerResult {
+    if member.chat.is_private() {
+        return Ok(());
+    }
+    let was_member = !matches!(
+        member.old_chat_member.status(),
+        teloxide::types::ChatMemberStatus::Left | teloxide::types::ChatMemberStatus::Banned
+    );
+    let is_member = matches!(
+        member.new_chat_member.status(),
+        teloxide::types::ChatMemberStatus::Member
+            | teloxide::types::ChatMemberStatus::Administrator
+    );
+    if was_member || !is_member {
+        return Ok(());
+    }
+    if state.chat_allowed(member.chat.id.0).await? {
+        return Ok(());
+    }
+    let lang = Lang::from_telegram_hint(
+        member.from.language_code.as_deref(),
+        state.config.default_lang,
+    );
+    if let Err(error) = send::send_html(&bot, member.chat.id, i18n::group_added_welcome(lang)).await
+    {
+        warn!(%error, chat_id = member.chat.id.0, "could not send group welcome");
+    }
+    Ok(())
+}
+
 pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerResult {
     let mut request_metrics = RequestMetrics::new();
 
@@ -83,8 +119,11 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
     if let Some(document) = document {
         request_metrics.count();
         // A bare `/import` was answered with a file. Consume the one-shot marker
-        // so a later unrelated message is not mistaken for playlist content.
-        if let Some(user) = msg.from.as_ref() {
+        // in private chats so a later unrelated message is not mistaken for
+        // playlist content.
+        if msg.chat.is_private()
+            && let Some(user) = msg.from.as_ref()
+        {
             let _ = state.take_pending_import(user.id.0 as i64).await?;
         }
         return crate::bot::import::handle_document(state, bot, msg, &document).await;
@@ -96,7 +135,9 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
 
     if text.trim_start().starts_with('/') {
         // Any command cancels a waiting `/import`; `/import` re-arms it below.
-        if let Some(user) = msg.from.as_ref() {
+        if msg.chat.is_private()
+            && let Some(user) = msg.from.as_ref()
+        {
             let _ = state.take_pending_import(user.id.0 as i64).await?;
         }
         let Some(command) = commands::parse_command(text, &state.bot_username) else {
@@ -136,6 +177,9 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
     // enabled, auto-handle recognized music links (Spotify, YouTube, Deezer,
     // SoundCloud, Apple Music, Bandcamp) without requiring a slash command.
     if !msg.chat.is_private() {
+        if msg.is_automatic_forward() {
+            return Ok(());
+        }
         let parsed = parse_input(&input);
         if !matches!(parsed, ParsedInput::Track(_) | ParsedInput::Album(_)) {
             return Ok(());
@@ -147,6 +191,9 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
             return Ok(());
         };
         let user_id = from.id.0 as i64;
+        if from.is_bot || matches!(user_id, 777_000 | 1_087_968_824 | 136_817_688) {
+            return Ok(());
+        }
         let preferred = common::domain::Lang::from_telegram_hint(
             from.language_code.as_deref(),
             state.config.default_lang,
@@ -365,7 +412,10 @@ async fn handle_search(
         state.db.put_selections(&db_rows),
     );
     let heard = heard_res.unwrap_or_default();
-    put_res?;
+    if let Err(error) = put_res {
+        let _ = bot.delete_message(chat, progress.id).await;
+        return Err(error.into());
+    }
 
     let mut rows = Vec::with_capacity(page.len() + 1);
     for (offset, (selection_id, result)) in track_ids.into_iter().zip(&page).enumerate() {
@@ -451,9 +501,21 @@ pub async fn handle_search_page(
     lang: Lang,
     user_id: i64,
 ) -> HandlerResult {
+    if !state.limiter.allow(user_id).await? {
+        let _ = bot
+            .answer_callback_query(query.id.clone())
+            .text(i18n::rate_limited(lang, state.config.rate_limit_per_min))
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
     let (answer_res, page_res) = tokio::join!(
         bot.answer_callback_query(query.id.clone()),
-        state.get_selection::<SearchPage>(selection_id, crate::state::selection::SEARCH_PAGE),
+        state.get_selection_for_user::<SearchPage>(
+            selection_id,
+            crate::state::selection::SEARCH_PAGE,
+            user_id,
+        ),
     );
     let _ = answer_res;
     let Some(message) = query.regular_message() else {
@@ -842,6 +904,7 @@ pub async fn deliver_album(
     let mut ok = 0usize;
     let mut failed = 0usize;
     let mut done = 0usize;
+    let mut cancelled = false;
     let mut failed_titles: Vec<String> = Vec::new();
     let mut last_edit = Instant::now();
     while let Some(joined) = set.join_next().await {
@@ -851,6 +914,13 @@ pub async fn deliver_album(
                 ok += 1;
             }
             Ok((track_title, Err(error))) => {
+                if error.downcast_ref::<AppError>().is_some_and(
+                    |e| matches!(e, AppError::Message(msg) if msg == "download cancelled by user"),
+                ) {
+                    cancelled = true;
+                    set.abort_all();
+                    break;
+                }
                 failed += 1;
                 warn!(%track_title, %error, "album track delivery failed");
                 if failed_titles.len() < 8 {
@@ -862,8 +932,15 @@ pub async fn deliver_album(
                 warn!(%error, "album track task failed to join");
             }
         }
+        if let Some((id, db)) = &job
+            && db.job_cancel_requested(id).await.unwrap_or(false)
+        {
+            cancelled = true;
+            set.abort_all();
+            break;
+        }
         done += 1;
-        if last_edit.elapsed() >= std::time::Duration::from_secs(2) || done == total {
+        if last_edit.elapsed() >= std::time::Duration::from_secs(2) {
             let mut progress_text = i18n::album_progress(lang, done, total, &title);
             if let Some(remaining) =
                 empirical_remaining_secs(total, done, started.elapsed().as_secs_f64())
@@ -874,6 +951,10 @@ pub async fn deliver_album(
             let _ = edit_html(bot, chat, progress, progress_text).await;
             last_edit = Instant::now();
         }
+    }
+    if cancelled {
+        while set.join_next().await.is_some() {}
+        return Err(cancelled_error().into());
     }
 
     let mut final_text = i18n::album_done(lang, ok, failed);
@@ -1082,12 +1163,11 @@ async fn pick_and_fetch_band_photo(client: &reqwest::Client, pool: &[String]) ->
 /// each section is sent separately; an over-long source is cut at 2040 UTF-16
 /// units (astral emoji count double) to stay safely inside the 4096 cap.
 fn info_section(icon: &str, name: &str, body: &str) -> String {
-    let short = truncate_utf16(body.trim(), 2040);
-    format!(
-        "{icon} <b>{}</b>\n\n{}",
-        escape_html(name.trim()),
-        escape_html(short.trim_end())
-    )
+    let header = format!("{icon} <b>{}</b>\n\n", escape_html(name.trim()));
+    let escaped_body = escape_html(body.trim());
+    let budget = 4096usize.saturating_sub(header.encode_utf16().count());
+    let short = truncate_escaped_utf16(&escaped_body, budget);
+    format!("{header}{}", short.trim_end())
 }
 
 /// Caption for the album-info photo. Deliberately language-neutral (symbols,
@@ -1095,13 +1175,9 @@ fn info_section(icon: &str, name: &str, body: &str) -> String {
 /// album wiki are sent as separate messages instead of being squeezed into
 /// the 1024-character caption limit.
 fn album_info_caption(title: &str, artist: &str, facts: Option<&providers::AlbumFacts>) -> String {
-    let title = truncate_utf16(title.trim(), 400);
-    let artist = truncate_utf16(artist.trim(), 400);
-    let mut header = format!(
-        "💿 <b>{}</b>\n🎤 {}",
-        escape_html(&title),
-        escape_html(&artist)
-    );
+    let title = truncate_escaped_utf16(&escape_html(title.trim()), 400);
+    let artist = truncate_escaped_utf16(&escape_html(artist.trim()), 400);
+    let mut header = format!("💿 <b>{title}</b>\n🎤 {artist}");
     if let Some(facts) = facts {
         let mut parts: Vec<String> = Vec::new();
         if let Some(year) = facts
@@ -1118,7 +1194,7 @@ fn album_info_caption(title: &str, artist: &str, facts: Option<&providers::Album
             .map(str::trim)
             .filter(|label| !label.is_empty())
         {
-            parts.push(escape_html(&truncate_utf16(label, 60)));
+            parts.push(truncate_escaped_utf16(&escape_html(label), 60));
         }
         let genres = facts
             .genres
@@ -1304,6 +1380,10 @@ pub fn tags_caption(meta: &TrackMeta, tags_enabled: bool) -> Option<String> {
     Some(caption)
 }
 
+fn uses_custom_audio(user: &common::domain::UserRecord) -> bool {
+    user.audio_format != "auto" || user.normalize_audio
+}
+
 /// Serve a cache entry if possible. A stale `file_id` is purged so the caller
 /// can fall back to a fresh download.
 pub async fn try_cache_send(
@@ -1314,6 +1394,9 @@ pub async fn try_cache_send(
     user_id: i64,
     user: &common::domain::UserRecord,
 ) -> Result<bool, BoxError> {
+    if uses_custom_audio(user) {
+        return Ok(false);
+    }
     let quality = user.quality;
     let tags_enabled = user.tags_enabled;
     let genre_analysis = user.genre_analysis;
@@ -1333,23 +1416,27 @@ pub async fn try_cache_send(
     match send::send_cached(bot, chat, &cached, caption.clone(), fav_markup.clone()).await {
         Ok(message_id) => {
             state.maybe_track_deletion(user_id, chat, message_id, user.auto_delete_hours);
-            state.manager.touch_cached(key, quality).await;
             state
                 .remember_track(user_id, &caption_meta, key, cached.provider)
                 .await;
             // The audio is already with Telegram. All remaining bookkeeping is
             // best-effort metadata: do NOT add two Postgres round trips to the
-            // cache-hit (S1) path. One detached task handles enrichment,
+            // cache-hit (S1) path. One detached task handles touch, enrichment,
             // listen + genres; losing it on a crash only costs a history row,
             // never a download (or an enriched caption).
             metrics::counter!("music_bot_cache_hits_total").increment(1);
             let record_state = state.clone();
             let record_bot = bot.clone();
+            let record_track_key = key.clone();
             let record_key = key.to_string();
             let mut record_meta = caption_meta.clone();
             let record_markup = fav_markup;
             let record_message_id = message_id;
             tokio::spawn(async move {
+                record_state
+                    .manager
+                    .touch_cached(&record_track_key, quality)
+                    .await;
                 // Enrichment that used to be awaited before the send now runs
                 // here. With tags on it feeds the caption edit; for the genre
                 // analyzer it supplies the genres to record.
@@ -1466,6 +1553,9 @@ pub async fn deliver_track_inner(
         match prepare_with_flac_fallback(state, &request, quality, user_id, hq_cover).await {
             Ok(value) => value,
             Err(error) => {
+                if let Some(task) = genre_task {
+                    task.abort();
+                }
                 metrics::counter!("music_bot_download_errors_total").increment(1);
                 warn!(key = %request.key, %error, "track preparation failed");
                 return Err(error.into());
@@ -1525,23 +1615,26 @@ pub async fn deliver_track_inner(
         .await
         .ok()
         .map(|meta| meta.len() as i64);
-    // Cache under the quality that was actually sent (FLAC fallback sends 320).
-    let sent_quality = if flac_fell_back { 320 } else { quality };
-    if let Err(error) = state
-        .manager
-        .record(
-            &request,
-            &prepared.meta,
-            file_id,
-            file_unique_id,
-            sent_quality,
-            size_bytes,
-            Some(message.chat.id.0),
-            Some(i64::from(message.id.0)),
-        )
-        .await
-    {
-        warn!(%error, key = %request.key, "could not cache uploaded track");
+    // Cache under the quality that was actually sent (FLAC fallback sends 320),
+    // skipping custom-format/normalized renders so they never pollute shared cache.
+    if !uses_custom_audio(user) {
+        let sent_quality = if flac_fell_back { 320 } else { quality };
+        if let Err(error) = state
+            .manager
+            .record(
+                &request,
+                &prepared.meta,
+                file_id,
+                file_unique_id,
+                sent_quality,
+                size_bytes,
+                Some(message.chat.id.0),
+                Some(i64::from(message.id.0)),
+            )
+            .await
+        {
+            warn!(%error, key = %request.key, "could not cache uploaded track");
+        }
     }
     state
         .remember_track(user_id, &prepared.meta, &request.key, request.provider)

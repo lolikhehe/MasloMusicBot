@@ -133,6 +133,7 @@ impl YtDlp {
             return Err(classify_failure(
                 &String::from_utf8_lossy(&output.stderr),
                 self.metadata_timeout,
+                0,
             ));
         }
 
@@ -172,6 +173,7 @@ impl YtDlp {
             return Err(classify_failure(
                 &String::from_utf8_lossy(&output.stderr),
                 self.metadata_timeout,
+                0,
             ));
         }
         let info: Info = serde_json::from_slice(&output.stdout).map_err(|error| {
@@ -217,6 +219,7 @@ impl YtDlp {
             return Err(classify_failure(
                 &String::from_utf8_lossy(&output.stderr),
                 self.metadata_timeout,
+                0,
             ));
         }
         let info: Info = serde_json::from_slice(&output.stdout).map_err(|error| {
@@ -311,6 +314,7 @@ impl YtDlp {
             return Err(classify_failure(
                 &String::from_utf8_lossy(&output.stderr),
                 self.download_timeout,
+                max_bytes,
             ));
         }
 
@@ -541,14 +545,16 @@ struct Info {
 
 impl Info {
     fn into_meta(self) -> TrackMeta {
-        let title = self.track.or(self.title).unwrap_or_default();
-        let performer = self
-            .artist
-            .or(self.creator)
-            .or(self.channel)
-            .or(self.uploader)
-            .filter(|value| !value.trim().is_empty());
-        let thumbnail_url = self.thumbnail.or_else(|| best_thumbnail(self.thumbnails));
+        let non_empty =
+            |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let title = non_empty(self.track)
+            .or_else(|| non_empty(self.title))
+            .unwrap_or_default();
+        let performer = non_empty(self.artist)
+            .or_else(|| non_empty(self.creator))
+            .or_else(|| non_empty(self.channel))
+            .or_else(|| non_empty(self.uploader));
+        let thumbnail_url = non_empty(self.thumbnail).or_else(|| best_thumbnail(self.thumbnails));
         let genres: Vec<String> = self
             .genres
             .unwrap_or_default()
@@ -558,9 +564,9 @@ impl Info {
             .take(4)
             .collect();
         TrackMeta {
-            title: title.trim().to_owned(),
+            title,
             performer,
-            album: self.album,
+            album: non_empty(self.album),
             duration_secs: duration_secs(self.duration),
             thumbnail_url,
             genres,
@@ -581,6 +587,7 @@ struct Thumbnail {
 fn best_thumbnail(thumbnails: Vec<Thumbnail>) -> Option<String> {
     thumbnails
         .into_iter()
+        .filter(|thumbnail| !thumbnail.url.trim().is_empty())
         .max_by_key(|thumbnail| {
             thumbnail
                 .width
@@ -636,12 +643,12 @@ fn album_track_from_entry(
     let source_url = entry
         .webpage_url
         .take()
-        .or_else(|| entry.url.take())
+        .or_else(|| entry.url.take().filter(|url| url.starts_with("http")))
         .or_else(|| {
-            entry
-                .id
-                .take()
-                .map(|id| format!("https://www.youtube.com/watch?v={id}"))
+            entry.id.take().map(|id| match provider {
+                Provider::SoundCloud => format!("https://soundcloud.com/tracks/{id}"),
+                _ => format!("https://www.youtube.com/watch?v={id}"),
+            })
         })?;
     if !source_url.starts_with("http") {
         return None;
@@ -756,21 +763,31 @@ async fn find_output(dir: &Path) -> Result<(PathBuf, Option<PathBuf>), DownloadE
     let mut audio = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
         if matches!(
-            path.extension().and_then(|ext| ext.to_str()),
+            ext.as_deref(),
             Some("m4a" | "mp3" | "opus" | "ogg" | "flac" | "webm" | "mp4")
         ) {
             audio.push(path);
         }
     }
-    audio.sort_by_key(|path| match path.extension().and_then(|ext| ext.to_str()) {
-        Some("m4a") => 0,
-        Some("mp3") => 1,
-        Some("opus") => 2,
-        Some("ogg") => 3,
-        Some("flac") => 4,
-        Some("webm") => 5,
-        _ => 6,
+    audio.sort_by_key(|path| {
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("m4a") => 0,
+            Some("mp3") => 1,
+            Some("opus") => 2,
+            Some("ogg") => 3,
+            Some("flac") => 4,
+            Some("webm") => 5,
+            _ => 6,
+        }
     });
     let audio = audio
         .into_iter()
@@ -833,10 +850,10 @@ fn queue_timeout_message(timeout: Duration) -> String {
     )
 }
 
-fn classify_failure(stderr: &str, timeout: Duration) -> DownloadError {
+fn classify_failure(stderr: &str, timeout: Duration, max_bytes: u64) -> DownloadError {
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("private video")
-        || lower.contains("private")
+        || lower.contains("this video is private")
         || lower.contains("login")
         || lower.contains("sign in")
         || lower.contains("age-restricted")
@@ -846,12 +863,13 @@ fn classify_failure(stderr: &str, timeout: Duration) -> DownloadError {
     } else if lower.contains("not available in your country")
         || lower.contains("geo-restricted")
         || lower.contains("geo restricted")
-        || lower.contains("region")
+        || lower.contains("blocked in your country")
+        || lower.contains("not available in your region")
     {
         DownloadError::RegionLocked
     } else if lower.contains("max-filesize") || lower.contains("file is larger") {
         DownloadError::TooLarge {
-            limit: 0,
+            limit: max_bytes,
             actual: 0,
         }
     } else if lower.contains("video unavailable")
@@ -897,7 +915,7 @@ mod tests {
     #[test]
     fn maps_private_errors() {
         assert!(matches!(
-            classify_failure("ERROR: Private video", Duration::from_secs(1)),
+            classify_failure("ERROR: Private video", Duration::from_secs(1), 0),
             DownloadError::Private
         ));
     }
@@ -917,7 +935,7 @@ mod tests {
     #[test]
     fn maps_region_errors() {
         assert!(matches!(
-            classify_failure("not available in your country", Duration::from_secs(1)),
+            classify_failure("not available in your country", Duration::from_secs(1), 0),
             DownloadError::RegionLocked
         ));
     }
@@ -927,7 +945,11 @@ mod tests {
         // Real stderr observed on a SoundCloud result: "ERROR: [soundcloud]
         // 841134535: This video is DRM protected".
         assert!(matches!(
-            classify_failure("ERROR: This video is DRM protected", Duration::from_secs(1)),
+            classify_failure(
+                "ERROR: This video is DRM protected",
+                Duration::from_secs(1),
+                0
+            ),
             DownloadError::NotFound
         ));
     }

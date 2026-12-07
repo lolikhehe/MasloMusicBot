@@ -9,10 +9,9 @@ use common::domain::{
     TrackMeta, TrackRequest,
 };
 use common::error::DownloadError;
+use moka::future::Cache;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use url::Url;
 
 /// Which catalog entry an artwork lookup should target.
@@ -46,7 +45,7 @@ pub struct AlbumFacts {
 #[derive(Clone)]
 pub struct ExternalResolver {
     client: reqwest::Client,
-    album_facts_cache: Arc<Mutex<HashMap<String, (AlbumFacts, Instant)>>>,
+    album_facts_cache: Cache<String, AlbumFacts>,
 }
 
 impl ExternalResolver {
@@ -54,7 +53,10 @@ impl ExternalResolver {
         let client = crate::http::client(timeout)?;
         Ok(Self {
             client,
-            album_facts_cache: Arc::new(Mutex::new(HashMap::new())),
+            album_facts_cache: Cache::builder()
+                .max_capacity(256)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
         })
     }
 
@@ -86,34 +88,12 @@ impl ExternalResolver {
         })
     }
 
-    fn cache_album_facts(&self, id: &str, facts: AlbumFacts) {
-        const TTL: Duration = Duration::from_secs(600);
-        const MAX_ENTRIES: usize = 256;
-        let now = Instant::now();
-        let mut guard = self
-            .album_facts_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.len() >= MAX_ENTRIES {
-            guard.retain(|_, (_, ts)| now.duration_since(*ts) < TTL);
-            if guard.len() >= MAX_ENTRIES {
-                guard.clear();
-            }
-        }
-        guard.insert(id.to_owned(), (facts, now));
+    async fn cache_album_facts(&self, id: &str, facts: AlbumFacts) {
+        self.album_facts_cache.insert(id.to_owned(), facts).await;
     }
 
-    fn cached_album_facts(&self, id: &str) -> Option<AlbumFacts> {
-        const TTL: Duration = Duration::from_secs(600);
-        let now = Instant::now();
-        let guard = self
-            .album_facts_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .get(id)
-            .filter(|(_, ts)| now.duration_since(*ts) < TTL)
-            .map(|(facts, _)| facts.clone())
+    async fn cached_album_facts(&self, id: &str) -> Option<AlbumFacts> {
+        self.album_facts_cache.get(id).await
     }
 
     /// Fill metadata for an external track and turn its target into a search.
@@ -176,10 +156,10 @@ impl ExternalResolver {
         }
         Ok(TrackMeta {
             title,
-            performer: body.author_name.filter(|value| !value.trim().is_empty()),
+            performer: non_empty_str(body.author_name),
             album: None,
             duration_secs: None,
-            thumbnail_url: body.thumbnail_url,
+            thumbnail_url: non_empty_str(body.thumbnail_url),
             genres: Vec::new(),
         })
     }
@@ -215,6 +195,11 @@ impl ExternalResolver {
     }
 
     async fn deezer_track(&self, id: &str) -> Result<TrackMeta, DownloadError> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DownloadError::Unsupported(
+                "invalid Deezer track id".to_owned(),
+            ));
+        }
         let track: DeezerTrack = self
             .get_json(
                 self.client
@@ -223,15 +208,22 @@ impl ExternalResolver {
                 true,
             )
             .await?;
+        check_deezer_error(track.error.as_ref())?;
         if track.title.trim().is_empty() {
             return Err(DownloadError::NotFound);
         }
-        let performer = track.artist.map(|artist| artist.name);
+        let performer = track
+            .artist
+            .and_then(|artist| non_empty_str(Some(artist.name)));
         let album_info = track.album;
-        let album = album_info.as_ref().and_then(|album| album.title.clone());
+        let album = album_info
+            .as_ref()
+            .and_then(|album| non_empty_str(album.title.clone()));
         let thumbnail_url = album_info
-            .and_then(|album| album.cover_xl.or(album.cover_big))
-            .or(track.cover_xl);
+            .and_then(|album| {
+                non_empty_str(album.cover_xl).or_else(|| non_empty_str(album.cover_big))
+            })
+            .or_else(|| non_empty_str(track.cover_xl));
         Ok(TrackMeta {
             title: track.title,
             performer,
@@ -264,6 +256,7 @@ impl ExternalResolver {
                 false,
             )
             .await?;
+        check_deezer_error(page.error.as_ref())?;
         Ok(deezer_results_from_page(page))
     }
 
@@ -287,6 +280,7 @@ impl ExternalResolver {
                 false,
             )
             .await?;
+        check_deezer_error(page.error.as_ref())?;
         Ok(deezer_albums_from_page(page))
     }
 
@@ -311,6 +305,7 @@ impl ExternalResolver {
                 false,
             )
             .await?;
+        check_deezer_error(page.error.as_ref())?;
         Ok(deezer_playlists_from_page(page))
     }
 
@@ -340,6 +335,7 @@ impl ExternalResolver {
                 false,
             )
             .await?;
+        check_deezer_error(page.error.as_ref())?;
         Ok(artwork_from_page(kind, page))
     }
 
@@ -444,6 +440,8 @@ impl ExternalResolver {
                 true,
             )
             .await?;
+        check_deezer_error(body.error.as_ref())?;
+        check_deezer_error(body.tracks.error.as_ref())?;
 
         if endpoint == "album" && !body.title.trim().is_empty() {
             self.cache_album_facts(
@@ -460,10 +458,11 @@ impl ExternalResolver {
                         .map(DeezerGenreList::into_names)
                         .unwrap_or_default(),
                 },
-            );
+            )
+            .await;
         }
 
-        let cover = body.cover_xl.or(body.cover_big);
+        let cover = non_empty_str(body.cover_xl).or_else(|| non_empty_str(body.cover_big));
         let album_name = body.title;
         let mut tracks = Vec::new();
         for track in body.tracks.data.into_iter().take(limit) {
@@ -499,7 +498,7 @@ impl ExternalResolver {
         let Some(id) = album_id_from_url(source_url, "deezer.com", &["album"]) else {
             return Ok(None);
         };
-        if let Some(cached) = self.cached_album_facts(&id) {
+        if let Some(cached) = self.cached_album_facts(&id).await {
             return Ok(Some(cached));
         }
         let body: DeezerAlbumDetail = self
@@ -510,6 +509,7 @@ impl ExternalResolver {
                 true,
             )
             .await?;
+        check_deezer_error(body.error.as_ref())?;
         if body.title.trim().is_empty() {
             return Ok(None);
         }
@@ -525,7 +525,7 @@ impl ExternalResolver {
                 .map(DeezerGenreList::into_names)
                 .unwrap_or_default(),
         };
-        self.cache_album_facts(&id, facts.clone());
+        self.cache_album_facts(&id, facts.clone()).await;
         Ok(Some(facts))
     }
 
@@ -550,10 +550,11 @@ impl ExternalResolver {
                 false,
             )
             .await?;
+        check_deezer_error(search.error.as_ref())?;
         let Some(artist) = search.data.into_iter().next() else {
             return Ok(None);
         };
-        let limit_str = limit.to_string();
+        let limit_str = limit.clamp(1, 50).to_string();
         let top: DeezerTrackList = self
             .get_json(
                 self.client
@@ -565,11 +566,7 @@ impl ExternalResolver {
             .await?;
         // Deezer can answer 200 with an error envelope. That is an outage, not
         // "this artist has no top tracks" (which callers render as "none").
-        if top.error.is_some() {
-            return Err(DownloadError::SourceUnavailable(
-                "deezer endpoint not found".to_owned(),
-            ));
-        }
+        check_deezer_error(top.error.as_ref())?;
         let results = deezer_results_from_page(top);
         Ok((!results.is_empty()).then_some(results))
     }
@@ -594,6 +591,7 @@ impl ExternalResolver {
                 false,
             )
             .await?;
+        check_deezer_error(search.error.as_ref())?;
         let Some(seed) = search.data.into_iter().next() else {
             return Ok(Vec::new());
         };
@@ -606,6 +604,7 @@ impl ExternalResolver {
                 false,
             )
             .await?;
+        check_deezer_error(related.error.as_ref())?;
         if related.data.is_empty() {
             return Ok(Vec::new());
         }
@@ -675,7 +674,11 @@ impl ExternalResolver {
     }
 
     async fn apple_album(&self, album: &AlbumRef, limit: usize) -> Result<Album, DownloadError> {
+        if limit == 0 {
+            return Err(DownloadError::NotFound);
+        }
         let id = album_id_from_url(album.url.as_deref(), "music.apple.com", &["album"])
+            .or_else(|| album_id_from_url(album.url.as_deref(), "itunes.apple.com", &["album"]))
             .ok_or_else(|| {
                 DownloadError::Unsupported("invalid Apple Music album URL".to_owned())
             })?;
@@ -780,9 +783,32 @@ fn upgrade_artwork(url: String) -> String {
     url.replace("100x100bb", "600x600bb")
 }
 
+fn non_empty_str(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+fn check_deezer_error(err: Option<&serde_json::Value>) -> Result<(), DownloadError> {
+    let Some(err) = err else {
+        return Ok(());
+    };
+    if err.get("code").and_then(|v| v.as_u64()) == Some(800) {
+        return Err(DownloadError::NotFound);
+    }
+    let msg = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("deezer error");
+    Err(DownloadError::SourceUnavailable(format!("deezer: {msg}")))
+}
+
 fn album_id_from_url(url: Option<&str>, host: &str, kinds: &[&str]) -> Option<String> {
     let url = Url::parse(url?).ok()?;
-    if !url.host_str()?.contains(host) {
+    let actual_host = url.host_str()?;
+    let matches_host = actual_host == host
+        || actual_host
+            .strip_suffix(host)
+            .is_some_and(|prefix| prefix.ends_with('.'));
+    if !matches_host {
         return None;
     }
     let segments: Vec<&str> = url
@@ -808,7 +834,12 @@ fn deezer_playlists_from_page(page: DeezerPlaylistList) -> Vec<AlbumSearchResult
                 .link
                 .unwrap_or_else(|| format!("https://www.deezer.com/playlist/{}", item.id)),
             title: item.title,
-            artist: item.creator_name,
+            artist: item
+                .creator
+                .and_then(|c| c.name)
+                .or(item.creator_name)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             track_count: item.nb_tracks,
         })
         .collect()
@@ -868,8 +899,10 @@ fn deezer_results_from_page(page: DeezerTrackList) -> Vec<SearchResult> {
         let album_info = track.album;
         let album = album_info.as_ref().and_then(|album| album.title.clone());
         let thumbnail_url = album_info
-            .and_then(|album| album.cover_xl.or(album.cover_big))
-            .or(track.cover_xl);
+            .and_then(|album| {
+                non_empty_str(album.cover_xl).or_else(|| non_empty_str(album.cover_big))
+            })
+            .or_else(|| non_empty_str(track.cover_xl));
         let meta = TrackMeta {
             title,
             performer,
@@ -896,18 +929,19 @@ fn deezer_results_from_page(page: DeezerTrackList) -> Vec<SearchResult> {
 /// the three response shapes can be unit-tested without network access.
 fn artwork_from_page(kind: ArtworkKind, page: DeezerArtworkPage) -> Option<String> {
     let first = page.data.into_iter().next()?;
-    let image = match kind {
-        ArtworkKind::Track => first
-            .album
-            .and_then(|album| album.cover_xl.or(album.cover_big).or(album.cover_medium)),
-        ArtworkKind::Album => first.cover_xl.or(first.cover_big).or(first.cover_medium),
-        ArtworkKind::Artist => first
-            .picture_xl
-            .or(first.picture_big)
-            .or(first.picture_medium),
-    }?;
-    let trimmed = image.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    match kind {
+        ArtworkKind::Track => first.album.and_then(|album| {
+            non_empty_str(album.cover_xl)
+                .or_else(|| non_empty_str(album.cover_big))
+                .or_else(|| non_empty_str(album.cover_medium))
+        }),
+        ArtworkKind::Album => non_empty_str(first.cover_xl)
+            .or_else(|| non_empty_str(first.cover_big))
+            .or_else(|| non_empty_str(first.cover_medium)),
+        ArtworkKind::Artist => non_empty_str(first.picture_xl)
+            .or_else(|| non_empty_str(first.picture_big))
+            .or_else(|| non_empty_str(first.picture_medium)),
+    }
 }
 
 /// Track/album lookups by id: a 404 means the requested item is gone.
@@ -968,6 +1002,7 @@ struct ItunesTrack {
 struct DeezerArtist {
     #[serde(default)]
     id: u64,
+    #[serde(default)]
     name: String,
 }
 
@@ -975,6 +1010,8 @@ struct DeezerArtist {
 struct DeezerArtistSearchPage {
     #[serde(default)]
     data: Vec<DeezerArtist>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -989,7 +1026,9 @@ struct DeezerAlbumInfo {
 
 #[derive(Debug, Deserialize)]
 struct DeezerTrack {
+    #[serde(default)]
     id: u64,
+    #[serde(default)]
     title: String,
     #[serde(default)]
     duration: Option<u32>,
@@ -999,6 +1038,8 @@ struct DeezerTrack {
     album: Option<DeezerAlbumInfo>,
     #[serde(default)]
     cover_xl: Option<String>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1013,11 +1054,15 @@ struct DeezerTrackList {
 struct DeezerAlbumList {
     #[serde(default)]
     data: Vec<DeezerAlbumItem>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct DeezerAlbumItem {
+    #[serde(default)]
     id: u64,
+    #[serde(default)]
     title: String,
     #[serde(default)]
     nb_tracks: Option<u32>,
@@ -1029,14 +1074,26 @@ struct DeezerAlbumItem {
 struct DeezerPlaylistList {
     #[serde(default)]
     data: Vec<DeezerPlaylistItem>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeezerNamed {
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct DeezerPlaylistItem {
+    #[serde(default)]
     id: u64,
+    #[serde(default)]
     title: String,
     #[serde(default)]
     nb_tracks: Option<u32>,
+    #[serde(default)]
+    creator: Option<DeezerNamed>,
     #[serde(default)]
     creator_name: Option<String>,
     #[serde(default)]
@@ -1045,6 +1102,7 @@ struct DeezerPlaylistItem {
 
 #[derive(Debug, Deserialize)]
 struct DeezerAlbum {
+    #[serde(default)]
     title: String,
     #[serde(default)]
     cover_xl: Option<String>,
@@ -1060,12 +1118,16 @@ struct DeezerAlbum {
     genres: Option<DeezerGenreList>,
     #[serde(default)]
     tracks: DeezerTrackList,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct DeezerArtworkPage {
     #[serde(default)]
     data: Vec<DeezerArtworkItem>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1108,6 +1170,8 @@ struct DeezerAlbumDetail {
     label: Option<String>,
     #[serde(default)]
     genres: Option<DeezerGenreList>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]

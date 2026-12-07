@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT u.user_id AS user_id, s.chat_id AS chat_id, u.language AS language\n             FROM podcast_subs s JOIN users u ON u.user_id = s.user_id\n             WHERE s.feed_id = $1",
+  "query": "SELECT u.user_id AS user_id, s.chat_id AS chat_id, u.language AS language\n             FROM podcast_subs s JOIN users u ON u.user_id = s.user_id\n             WHERE s.feed_id = $1 AND u.banned = 0",
   "describe": {
     "columns": [
       {
@@ -48,5 +48,5 @@
       false
     ]
   },
-  "hash": "3d1693d0e59e59d33163dd86af86e1e3ef18af26f42401bdef7a3220783b9aec"
+  "hash": "779efe476b823cc0d3fe40ed8bf37c224426ef32038e5f76bf547c07fa96a463"
 }

@@ -55,7 +55,7 @@ async fn resolve_query(
 /// spaces around it is treated as artist/title so hyphens in names survive.
 pub fn split_query(query: &str) -> (Option<String>, String) {
     let query = query.trim();
-    for separator in [" — ", " – ", " - ", " | ", " —", " – "] {
+    for separator in [" — ", " – ", " - ", " | ", " —", " –"] {
         if let Some((artist, title)) = query.split_once(separator) {
             let artist = artist.trim();
             let title = title.trim();
@@ -84,10 +84,12 @@ fn selection(artist: Option<&str>, title: &str, lang: Lang, found: &Lyrics) -> L
 
 fn body(selection: &LyricsSelection) -> String {
     let lang = Lang::from_code(&selection.lang).unwrap_or(Lang::En);
-    let mut text = i18n::lyrics_header(lang, &selection.source, selection.synced);
-    text.push_str(&handlers::escape_html(&selection.text));
-    text.push_str(&i18n::lyrics_footer(lang));
-    text
+    let header = i18n::lyrics_header(lang, &selection.source, selection.synced);
+    let footer = i18n::lyrics_footer(lang);
+    let overhead = header.encode_utf16().count() + footer.encode_utf16().count();
+    let budget = 4096usize.saturating_sub(overhead);
+    let escaped = handlers::truncate_escaped_utf16(&handlers::escape_html(&selection.text), budget);
+    format!("{header}{escaped}{footer}")
 }
 
 fn keyboard(
@@ -194,6 +196,9 @@ pub async fn handle_lrc_callback(
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
+    if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
+        return Ok(());
+    }
     let Some(saved) = state
         .get_selection::<LyricsSelection>(id, crate::state::selection::LYRICS)
         .await?
@@ -204,18 +209,24 @@ pub async fn handle_lrc_callback(
         return Ok(());
     };
     let lang = Lang::from_code(&saved.lang).unwrap_or(Lang::En);
-    let file_name = format!(
-        "{}.lrc",
-        saved
-            .title
-            .chars()
-            .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' {
+    let safe: String = saved
+        .title
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == ' ' {
                 ch
             } else {
                 '_'
-            })
-            .collect::<String>()
-    );
+            }
+        })
+        .collect();
+    let stem = safe.trim();
+    let stem = if stem.is_empty() {
+        "lyrics".to_owned()
+    } else {
+        handlers::truncate(stem, 80)
+    };
+    let file_name = format!("{stem}.lrc");
     let input = InputFile::memory(lrc.into_bytes()).file_name(file_name);
     bot.send_document(message.chat.id, input)
         .caption(i18n::lyrics_lrc_sent(lang))
@@ -229,14 +240,19 @@ pub async fn handle_alt_source_callback(
     query: &CallbackQuery,
     id: &str,
 ) -> HandlerResult {
-    let _ = bot.answer_callback_query(query.id.clone()).await;
     let Some(message) = query.regular_message() else {
+        let _ = bot.answer_callback_query(query.id.clone()).await;
         return Ok(());
     };
+    if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
+        let _ = bot.answer_callback_query(query.id.clone()).await;
+        return Ok(());
+    }
     let Some(saved) = state
         .get_selection::<LyricsSelection>(id, crate::state::selection::LYRICS)
         .await?
     else {
+        let _ = bot.answer_callback_query(query.id.clone()).await;
         return Ok(());
     };
     let lang = Lang::from_code(&saved.lang).unwrap_or(Lang::En);
@@ -252,14 +268,14 @@ pub async fn handle_alt_source_callback(
             .await
     };
     let Some(found) = alternate else {
-        bot.edit_message_text(
-            message.chat.id,
-            message.id,
-            i18n::lyrics_no_other_source(lang),
-        )
-        .await?;
+        let _ = bot
+            .answer_callback_query(query.id.clone())
+            .text(i18n::lyrics_no_other_source(lang))
+            .show_alert(true)
+            .await;
         return Ok(());
     };
+    let _ = bot.answer_callback_query(query.id.clone()).await;
     let snapshot = selection(saved.artist.as_deref(), &saved.title, lang, &found);
     let has_lrc = snapshot.lrc.is_some();
     let text = body(&snapshot);

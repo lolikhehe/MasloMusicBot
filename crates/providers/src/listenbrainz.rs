@@ -177,7 +177,7 @@ impl StatsKind {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().as_str() {
+        match value.trim().to_lowercase().as_str() {
             "track" | "tracks" | "trek" | "треки" | "т" => Some(Self::Tracks),
             "album" | "albums" | "альбом" | "альбоми" | "а" => Some(Self::Albums),
             "artist" | "artists" | "виконавець" | "виконавці" | "в" => {
@@ -234,6 +234,7 @@ impl ListenBrainzClient {
             let mut path = url.path_segments_mut().map_err(|()| {
                 DownloadError::SourceUnavailable("listenbrainz invalid base url".to_owned())
             })?;
+            path.pop_if_empty();
             for seg in segments {
                 path.push(seg);
             }
@@ -321,21 +322,23 @@ impl ListenBrainzClient {
             self.get_json::<StatsResponse>(&p_art, &q_all),
         );
         let playcount = count_res?.map(|r| r.payload.count).unwrap_or(0);
-        let tracks = rec_res
-            .ok()
-            .flatten()
-            .and_then(|r| r.payload.total_recording_count)
-            .unwrap_or(0);
-        let albums = rel_res
-            .ok()
-            .flatten()
-            .and_then(|r| r.payload.total_release_count)
-            .unwrap_or(0);
-        let artists = art_res
-            .ok()
-            .flatten()
-            .and_then(|r| r.payload.total_artist_count)
-            .unwrap_or(0);
+        let extract_stat = |label: &'static str,
+                            res: Result<Option<StatsResponse>, DownloadError>,
+                            pick: fn(&StatsPayload) -> Option<u64>|
+         -> u64 {
+            match res {
+                Ok(Some(r)) => pick(&r.payload).unwrap_or(0),
+                Ok(None) => 0,
+                Err(DownloadError::NotFound) => 0,
+                Err(err) => {
+                    tracing::warn!(user, kind = label, error = %err, "listenbrainz stats fetch failed");
+                    0
+                }
+            }
+        };
+        let tracks = extract_stat("recordings", rec_res, |p| p.total_recording_count);
+        let albums = extract_stat("releases", rel_res, |p| p.total_release_count);
+        let artists = extract_stat("artists", art_res, |p| p.total_artist_count);
         Ok(ProfileSummary {
             name: user.to_owned(),
             playcount,
@@ -393,7 +396,9 @@ fn map_reqwest(error: reqwest::Error) -> DownloadError {
 }
 
 fn caa_cover_url(release_mbid: Option<&str>, caa_id: Option<&serde_json::Value>) -> Option<String> {
-    let mbid = release_mbid.map(str::trim).filter(|s| !s.is_empty())?;
+    let mbid = release_mbid.map(str::trim).filter(|s| {
+        !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })?;
     let id = match caa_id? {
         serde_json::Value::Number(n) => n.as_u64().filter(|&v| v > 0)?.to_string(),
         serde_json::Value::String(s) => {
@@ -433,7 +438,7 @@ fn parse_latest_listen(
         .additional_info
         .as_ref()
         .and_then(|info| info.duration_ms)
-        .map(|ms| (ms / 1000) as u32)
+        .and_then(|ms| u32::try_from(ms / 1000).ok())
         .filter(|&secs| secs > 0);
     let thumbnail_url = tm
         .mbid_mapping
@@ -445,7 +450,11 @@ fn parse_latest_listen(
                 .and_then(|i| caa_cover_url(i.caa_release_mbid.as_deref(), i.caa_id.as_ref()))
         });
     let mut profile_url = reqwest::Url::parse("https://listenbrainz.org/user/").ok()?;
-    profile_url.path_segments_mut().ok()?.push(user);
+    profile_url
+        .path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .push(user);
     Some(NowPlaying {
         meta: TrackMeta {
             title: title.to_owned(),

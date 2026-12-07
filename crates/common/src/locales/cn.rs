@@ -198,8 +198,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "⏳ Too many requests. Limit: {per_minute} per minute." => {
             Some("⏳ 请求过于频繁。限制：每分钟 {per_minute} 次。")
         }
-        "ℹ️ Send links and search queries in a private chat with me. Commands work here too." => {
-            Some("ℹ️ 请在与我的私聊中发送链接和搜索查询。命令在这里同样可用。")
+        "ℹ️ Bot is disabled in this group. An admin can enable it with /groupmode on, or message me in a private chat." => {
+            Some(
+                "ℹ️ 本机器人在当前群组已禁用。管理员可使用 /groupmode on 启用，或私聊向我发送请求。",
+            )
         }
         "🔒 This track is private or requires signing in, so I cannot download it." => {
             Some("🔒 这首歌是私密的或需要登录，因此我无法下载。")
@@ -450,6 +452,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "🛑 Feed <b>{title}</b> stopped responding and was disabled. Remove it with /pod del." => {
             Some("🛑 订阅源 <b>{title}</b> 已停止响应并被禁用。请使用 /pod del 移除。")
+        }
+        "👋 Hi! Bot is disabled by default in groups. An admin can enable it with:\n/groupmode on\n\nOnce enabled, commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) will work here." => {
+            Some(
+                "👋 你好！机器人在群组中默认处于禁用状态。管理员可使用以下命令启用：\n/groupmode on\n\n启用后，命令（如 /trk、/alb）以及自动识别音乐链接（Spotify、YouTube、Deezer、SoundCloud、Apple Music、Bandcamp）将在本群生效。",
+            )
+        }
+        "ℹ️ /groupmode only works in groups." => Some("ℹ️ /groupmode 仅适用于群组。"),
+        "\n/recs — personalized picks\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcast feeds in this chat" => {
+            Some(
+                "\n/recs — 个性化推荐\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — 本聊天中的播客订阅",
+            )
+        }
+        "\n/trk &lt;name or link&gt; — find and download a track (works in groups too)" => {
+            Some("\n/trk &lt;歌名或链接&gt; — 搜索并下载单曲（群组中也可用）")
+        }
+        "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => {
+            Some("用法：/trk &lt;歌名或链接&gt;\n示例：/trk Candlemass Solitude")
         }
         _ => None,
     }

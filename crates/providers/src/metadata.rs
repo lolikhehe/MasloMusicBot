@@ -33,6 +33,7 @@ pub struct MetadataClient {
     mb_gate: Arc<Mutex<Option<Instant>>>,
     artist_genres: Cache<String, Vec<String>>,
     audiodb_artists: Cache<String, Option<AudioDbArtist>>,
+    album_dossiers: Cache<(String, String, Lang), AlbumDossier>,
 }
 
 impl MetadataClient {
@@ -46,6 +47,10 @@ impl MetadataClient {
                 .build(),
             audiodb_artists: Cache::builder()
                 .max_capacity(1_000)
+                .time_to_live(CACHE_TTL)
+                .build(),
+            album_dossiers: Cache::builder()
+                .max_capacity(500)
                 .time_to_live(CACHE_TTL)
                 .build(),
         })
@@ -67,7 +72,7 @@ impl MetadataClient {
         url: &str,
         query: &[(&str, &str)],
         pace_mb: bool,
-    ) -> Option<T> {
+    ) -> Result<T, ()> {
         if pace_mb {
             self.mb_pace().await;
         }
@@ -78,14 +83,14 @@ impl MetadataClient {
             .query(query)
             .send()
             .await
-            .ok()?;
+            .map_err(|_| ())?;
         if !response.status().is_success() {
-            return None;
+            return Err(());
         }
         let bytes = crate::http::read_bounded(response, MAX_BODY_BYTES)
             .await
-            .ok()?;
-        serde_json::from_slice(&bytes).ok()
+            .map_err(|_| ())?;
+        serde_json::from_slice(&bytes).map_err(|_| ())
     }
 
     /// Extract up to 8 cleaned subgenres for a track using MusicBrainz recordings,
@@ -110,7 +115,7 @@ impl MetadataClient {
                     escape_lucene(artist)
                 )
             };
-            if let Some(resp) = self
+            if let Ok(resp) = self
                 .get_json::<MbRecordingSearch>(
                     &format!("{MB_BASE}/recording/"),
                     &[("query", query.as_str()), ("fmt", "json"), ("limit", "3")],
@@ -138,21 +143,31 @@ impl MetadataClient {
             }
         }
 
+        let mut cleaned = clean_genres(raw.clone(), 8);
         if !artist.is_empty() {
             let artist_key = artist.to_lowercase();
             let artist_tags = if let Some(cached) = self.artist_genres.get(&artist_key).await {
-                cached
-            } else if clean_genres(raw.clone(), 8).len() < 5 {
-                let fetched = self.fetch_mb_artist_genres(artist, mbid.as_deref()).await;
-                self.artist_genres.insert(artist_key, fetched.clone()).await;
-                fetched
+                Some(cached)
+            } else if cleaned.len() < 5 {
+                self.artist_genres
+                    .try_get_with(
+                        artist_key,
+                        self.fetch_mb_artist_genres(artist, mbid.as_deref()),
+                    )
+                    .await
+                    .ok()
             } else {
-                Vec::new()
+                None
             };
-            raw.extend(artist_tags);
+            if let Some(tags) = artist_tags
+                && !tags.is_empty()
+            {
+                raw.extend(tags);
+                cleaned = clean_genres(raw.clone(), 8);
+            }
         }
 
-        if clean_genres(raw.clone(), 8).len() < 3
+        if cleaned.len() < 3
             && !artist.is_empty()
             && let Some(adb) = self.fetch_audiodb_artist(artist).await
         {
@@ -167,42 +182,41 @@ impl MetadataClient {
                     }
                 }
             }
+            cleaned = clean_genres(raw, 8);
         }
 
-        clean_genres(raw, 8)
+        cleaned
     }
 
-    async fn fetch_mb_artist_genres(&self, artist: &str, known_mbid: Option<&str>) -> Vec<String> {
+    async fn fetch_mb_artist_genres(
+        &self,
+        artist: &str,
+        known_mbid: Option<&str>,
+    ) -> Result<Vec<String>, ()> {
         let mbid = match known_mbid {
             Some(id) if !id.is_empty() => id.to_owned(),
             _ => {
                 let query = format!("artist:\"{}\"", escape_lucene(artist));
-                let Some(search) = self
+                let search = self
                     .get_json::<MbArtistSearch>(
                         &format!("{MB_BASE}/artist/"),
                         &[("query", query.as_str()), ("fmt", "json"), ("limit", "1")],
                         true,
                     )
-                    .await
-                else {
-                    return Vec::new();
-                };
+                    .await?;
                 let Some(first) = search.artists.into_iter().next() else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
                 first.id
             }
         };
-        let Some(detail) = self
+        let detail = self
             .get_json::<MbArtistDetail>(
                 &format!("{MB_BASE}/artist/{mbid}"),
                 &[("inc", "genres+tags"), ("fmt", "json")],
                 true,
             )
-            .await
-        else {
-            return Vec::new();
-        };
+            .await?;
         let mut combined: Vec<(i64, String)> = Vec::new();
         for g in detail.genres {
             if g.count.unwrap_or(1) > 0 && !g.name.trim().is_empty() {
@@ -215,7 +229,7 @@ impl MetadataClient {
             }
         }
         combined.sort_by_key(|a| std::cmp::Reverse(a.0));
-        combined.into_iter().map(|(_, name)| name).collect()
+        Ok(combined.into_iter().map(|(_, name)| name).collect())
     }
 
     /// Fetch localized artist biography, album history, and band/fanart photos.
@@ -224,6 +238,10 @@ impl MetadataClient {
         let album_title = album_title.trim();
         if artist.is_empty() {
             return AlbumDossier::default();
+        }
+        let cache_key = (artist.to_lowercase(), album_title.to_lowercase(), lang);
+        if let Some(cached) = self.album_dossiers.get(&cache_key).await {
+            return cached;
         }
         let target_lang = lang.wiki_code();
 
@@ -240,14 +258,14 @@ impl MetadataClient {
                 .as_ref()
                 .and_then(|a| a.localized_bio(lang))
                 .map(|s| s.trim().to_owned())
-                .filter(|s| s.len() >= 20)
+                .filter(|s| s.chars().count() >= 20)
         });
         let album_history = wiki_album.or_else(|| {
             adb_album
                 .as_ref()
                 .and_then(|a| a.localized_description(lang))
                 .map(|s| s.trim().to_owned())
-                .filter(|s| s.len() >= 20)
+                .filter(|s| s.chars().count() >= 20)
         });
 
         let mut raw_photos: Vec<String> = Vec::new();
@@ -286,11 +304,18 @@ impl MetadataClient {
             }
         }
 
-        AlbumDossier {
+        let dossier = AlbumDossier {
             bio,
             album_history,
             band_photos,
+        };
+        if dossier.bio.is_some()
+            || dossier.album_history.is_some()
+            || !dossier.band_photos.is_empty()
+        {
+            self.album_dossiers.insert(cache_key, dossier.clone()).await;
         }
+        dossier
     }
 
     async fn fetch_audiodb_artist(&self, artist: &str) -> Option<AudioDbArtist> {
@@ -298,19 +323,20 @@ impl MetadataClient {
         if key.is_empty() {
             return None;
         }
-        if let Some(cached) = self.audiodb_artists.get(&key).await {
-            return cached;
-        }
-        let resp = self
-            .get_json::<AudioDbArtistResponse>(
-                &format!("{AUDIODB_BASE}/search.php"),
-                &[("s", artist)],
-                false,
-            )
-            .await;
-        let found = resp.and_then(|r| r.artists.unwrap_or_default().into_iter().next());
-        self.audiodb_artists.insert(key, found.clone()).await;
-        found
+        self.audiodb_artists
+            .try_get_with(key, async {
+                let resp = self
+                    .get_json::<AudioDbArtistResponse>(
+                        &format!("{AUDIODB_BASE}/search.php"),
+                        &[("s", artist)],
+                        false,
+                    )
+                    .await?;
+                Ok::<_, ()>(resp.artists.unwrap_or_default().into_iter().next())
+            })
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn fetch_audiodb_album(&self, artist: &str, album_title: &str) -> Option<AudioDbAlbum> {
@@ -323,7 +349,8 @@ impl MetadataClient {
                 &[("s", artist), ("a", album_title)],
                 false,
             )
-            .await?;
+            .await
+            .ok()?;
         resp.album.unwrap_or_default().into_iter().next()
     }
 
@@ -405,7 +432,7 @@ impl MetadataClient {
 
     async fn wiki_search(&self, wiki_lang: &str, query: &str) -> Vec<WikiSearchHit> {
         let url = format!("https://{wiki_lang}.wikipedia.org/w/api.php");
-        let Some(resp) = self
+        let Ok(resp) = self
             .get_json::<WikiSearchResponse>(
                 &url,
                 &[
@@ -431,24 +458,29 @@ impl MetadataClient {
         want_langlink: Option<&str>,
     ) -> Option<WikiPageResult> {
         let url = format!("https://{wiki_lang}.wikipedia.org/w/api.php");
+        let prop = if want_langlink.is_some() {
+            "extracts|pageprops|pageimages|langlinks"
+        } else {
+            "extracts|pageprops|pageimages"
+        };
         let mut params = vec![
             ("action", "query"),
-            ("prop", "extracts|pageprops|pageimages|langlinks"),
+            ("prop", prop),
             ("explaintext", "1"),
             ("exsectionformat", "plain"),
             ("piprop", "original|thumbnail"),
             ("pithumbsize", "1200"),
-            ("lllimit", "100"),
             ("redirects", "1"),
             ("titles", title),
             ("format", "json"),
         ];
-        if want_langlink.is_none() {
-            params.retain(|(k, _)| *k != "langlinks" && *k != "lllimit");
+        if let Some(target) = want_langlink {
+            params.push(("lllang", target));
         }
         let resp = self
             .get_json::<WikiPagesResponse>(&url, &params, false)
-            .await?;
+            .await
+            .ok()?;
         let pages = resp.query?.pages?;
         let page = pages.into_values().next()?;
         if page.missing.is_some() {
@@ -679,7 +711,8 @@ pub fn trim_wiki_extract(text: &str) -> Option<String> {
         "曲目列表",
     ];
 
-    let mut kept: Vec<&str> = Vec::new();
+    let mut out = String::with_capacity(text.len().min(4096));
+    let mut pending_blank = false;
     for line in text.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -690,27 +723,21 @@ pub fn trim_wiki_extract(text: &str) -> Option<String> {
         {
             break;
         }
-        kept.push(line.trim_end());
-    }
-
-    let joined = kept.join("\n");
-    let mut normalized = String::with_capacity(joined.len());
-    let mut empty_run = 0u8;
-    for line in joined.lines() {
-        if line.trim().is_empty() {
-            empty_run = empty_run.saturating_add(1);
-            if empty_run <= 1 && !normalized.is_empty() {
-                normalized.push('\n');
+        if trimmed.is_empty() {
+            if !out.is_empty() {
+                pending_blank = true;
             }
-        } else {
-            empty_run = 0;
-            if !normalized.is_empty() {
-                normalized.push('\n');
-            }
-            normalized.push_str(line);
+            continue;
         }
+        if !out.is_empty() {
+            out.push('\n');
+            if pending_blank {
+                out.push('\n');
+            }
+        }
+        pending_blank = false;
+        out.push_str(line.trim_end());
     }
-    let out = normalized.trim().to_owned();
     (out.chars().count() >= 40).then_some(out)
 }
 

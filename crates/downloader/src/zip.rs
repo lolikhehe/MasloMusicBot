@@ -7,7 +7,7 @@ use async_zip::{Compression, ZipEntryBuilder};
 use common::error::{AppError, AppResult};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::compat::FuturesAsyncWriteCompatExt;
 
@@ -16,10 +16,44 @@ use tokio_util::compat::FuturesAsyncWriteCompatExt;
 pub const MAX_ZIP_TRACKS: usize = 25;
 pub const MAX_ZIP_BYTES: u64 = 900_000_000;
 
+/// TempDir wrapper whose `Drop` offloads recursive directory deletion to
+/// `spawn_blocking` when inside a Tokio runtime.
+pub struct AsyncTempDir(Option<TempDir>);
+
+impl AsyncTempDir {
+    pub async fn create_in(prefix: &str, tmp_dir: &Path) -> std::io::Result<Self> {
+        let prefix = prefix.to_owned();
+        let tmp_dir = tmp_dir.to_path_buf();
+        let dir = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new().prefix(&prefix).tempdir_in(tmp_dir)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(Self(Some(dir)))
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .expect("AsyncTempDir accessed after drop")
+            .path()
+    }
+}
+
+impl Drop for AsyncTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn_blocking(move || drop(dir));
+        }
+    }
+}
+
 pub struct ZipOutcome {
     pub path: PathBuf,
     pub tracks: usize,
-    pub(crate) _dir: TempDir,
+    pub(crate) _dir: AsyncTempDir,
     pub(crate) _permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -27,17 +61,17 @@ pub struct ZipOutcome {
 /// sum of the raw entry sizes (archive overhead is negligible at our scale).
 pub struct ZipWriter {
     writer: ZipFileWriter<BufWriter<tokio::fs::File>>,
-    dir: TempDir,
+    dir: AsyncTempDir,
     path: PathBuf,
     budget: u64,
     used: u64,
+    poisoned: bool,
 }
 
 impl ZipWriter {
     pub async fn create_in(tmp_dir: &Path, budget: u64) -> AppResult<Self> {
-        let dir = tempfile::Builder::new()
-            .prefix("zip-")
-            .tempdir_in(tmp_dir)
+        let dir = AsyncTempDir::create_in("zip-", tmp_dir)
+            .await
             .map_err(|error| AppError::Message(format!("cannot create zip temp dir: {error}")))?;
         let path = dir.path().join("album.zip");
         let file = tokio::fs::File::create(&path).await?;
@@ -48,45 +82,68 @@ impl ZipWriter {
             path,
             budget,
             used: 0,
+            poisoned: false,
         })
     }
 
     pub async fn add_file_from_path(&mut self, name: &str, path: &Path) -> AppResult<()> {
+        if self.poisoned {
+            return Err(AppError::Message("zip writer is poisoned".to_owned()));
+        }
         let size = tokio::fs::metadata(path).await?.len();
-        let next = self.used.saturating_add(size);
-        if next > self.budget {
+        let remaining = self.budget.saturating_sub(self.used);
+        if size > remaining {
+            let next = self.used.saturating_add(size);
             return Err(AppError::Message(format!(
                 "zip too large: {next} bytes would exceed the {} byte budget",
                 self.budget
             )));
         }
         let file = tokio::fs::File::open(path).await?;
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader =
+            BufReader::with_capacity(64 * 1024, file).take(remaining.saturating_add(1));
         let entry = ZipEntryBuilder::new(name.to_owned().into(), Compression::Stored);
         let entry_writer = self
             .writer
             .write_entry_stream(entry)
             .await
-            .map_err(|error| AppError::Other(Box::new(error)))?;
+            .map_err(|error| {
+                self.poisoned = true;
+                AppError::Other(Box::new(error))
+            })?;
         let mut compat = entry_writer.compat_write();
-        let copied = tokio::io::copy_buf(&mut reader, &mut compat).await?;
-        let final_used = self.used.saturating_add(copied);
-        if final_used > self.budget {
+        let copy_res = tokio::io::copy_buf(&mut reader, &mut compat).await;
+        let copied = match copy_res {
+            Ok(n) => n,
+            Err(error) => {
+                self.poisoned = true;
+                let _ = compat.into_inner().close().await;
+                return Err(error.into());
+            }
+        };
+        if copied > remaining {
+            self.poisoned = true;
+            let _ = compat.into_inner().close().await;
+            let final_used = self.used.saturating_add(copied);
             return Err(AppError::Message(format!(
                 "zip too large: {final_used} bytes would exceed the {} byte budget",
                 self.budget
             )));
         }
-        compat
-            .into_inner()
-            .close()
-            .await
-            .map_err(|error| AppError::Other(Box::new(error)))?;
-        self.used = final_used;
+        compat.into_inner().close().await.map_err(|error| {
+            self.poisoned = true;
+            AppError::Other(Box::new(error))
+        })?;
+        self.used = self.used.saturating_add(copied);
         Ok(())
     }
 
-    pub async fn finish(self) -> AppResult<(TempDir, PathBuf)> {
+    pub async fn finish(self) -> AppResult<(AsyncTempDir, PathBuf)> {
+        if self.poisoned {
+            return Err(AppError::Message(
+                "zip writer failed before finish".to_owned(),
+            ));
+        }
         let compat = self
             .writer
             .close()
@@ -126,20 +183,22 @@ fn sanitize_component(input: &str, byte_budget: usize) -> String {
     let cleaned: String = input
         .chars()
         .map(|ch| match ch {
-            '/' | '\\' | '"' | '\'' | '<' | '>' => ' ',
+            '/' | '\\' | '"' | '\'' | '<' | '>' | ':' | '*' | '?' | '|' => ' ',
             ch if ch.is_control() || is_format_char(ch) => ' ',
             ch => ch,
         })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() <= byte_budget {
-        return collapsed;
-    }
-    let mut end = byte_budget;
-    while !collapsed.is_char_boundary(end) {
-        end -= 1;
-    }
-    collapsed[..end].to_owned()
+    let sliced = if collapsed.len() <= byte_budget {
+        collapsed.as_str()
+    } else {
+        let mut end = byte_budget;
+        while !collapsed.is_char_boundary(end) {
+            end -= 1;
+        }
+        &collapsed[..end]
+    };
+    sliced.trim_matches(['.', ' ']).to_owned()
 }
 
 /// `{idx:02} - {sanitized}.{ext}` with unsafe characters removed, whitespace
@@ -152,7 +211,7 @@ pub fn zip_entry_name(idx: usize, title: &str, ext: &str) -> String {
     } else {
         sanitized
     };
-    let ext = sanitize_component(ext, 16);
+    let ext = sanitize_component(ext, 16).replace('.', "");
     let ext = if ext.is_empty() {
         "m4a".to_owned()
     } else {

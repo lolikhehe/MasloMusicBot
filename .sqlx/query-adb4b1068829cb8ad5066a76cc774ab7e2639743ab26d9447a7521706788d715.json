@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE download_jobs\n             SET status = 'queued', claimed_by = NULL, updated_at = $2\n             WHERE claimed_by = $1\n               AND status IN ('downloading', 'uploading')\n               AND cancel_requested = false",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "adb4b1068829cb8ad5066a76cc774ab7e2639743ab26d9447a7521706788d715"
+}

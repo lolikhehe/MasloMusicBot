@@ -212,9 +212,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "⏳ Too many requests. Limit: {per_minute} per minute." => {
             Some("⏳ Занадта шмат запытаў. Ліміт: {per_minute} у хвіліну.")
         }
-        "ℹ️ Send links and search queries in a private chat with me. Commands work here too." => {
+        "ℹ️ Bot is disabled in this group. An admin can enable it with /groupmode on, or message me in a private chat." => {
             Some(
-                "ℹ️ Адашліце спасылкі і пошукавыя запыты ў прыватным чаце з ботом. Каманды працуюць і тут.",
+                "ℹ️ Бот у гэтай групе адключаны. Адміністратар можа ўключыць яго камандай /groupmode on, або напішыце мне ў прыватны чат.",
             )
         }
         "🔒 This track is private or requires signing in, so I cannot download it." => {
@@ -493,6 +493,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "🛑 Фід <b>{title}</b> перастаў адказваць і быў адключаны. Прыбяры яго праз /pod del.",
             )
         }
+        "👋 Hi! Bot is disabled by default in groups. An admin can enable it with:\n/groupmode on\n\nOnce enabled, commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) will work here." => {
+            Some(
+                "👋 Прывітанне! Па змаўчанні ў групах бот адключаны. Адміністратар можа ўключыць яго камандай:\n/groupmode on\n\nПасля гэтага тут будуць працаваць каманды (напрыклад /trk, /alb) і аўтаматычнае распазнаванне музычных спасылак (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp).",
+            )
+        }
+        "ℹ️ /groupmode only works in groups." => {
+            Some("ℹ️ Каманда /groupmode працуе толькі ў групах.")
+        }
+        "\n/recs — personalized picks\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcast feeds in this chat" => {
+            Some(
+                "\n/recs — персанальныя рэкамендацыі\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — падкасты ў гэтым чаце",
+            )
+        }
+        "\n/trk &lt;name or link&gt; — find and download a track (works in groups too)" => Some(
+            "\n/trk &lt;назва або спасылка&gt; — знайсці і спампаваць трэк (працуе і ў групах)",
+        ),
+        "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => Some(
+            "Выкарыстанне: /trk &lt;назва трэка або спасылка&gt;\nПрыклад: /trk Candlemass Solitude",
+        ),
         _ => None,
     }
 }

@@ -214,9 +214,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "⏳ Too many requests. Limit: {per_minute} per minute." => {
             Some("⏳ Příliš mnoho požadavků. Limit: {per_minute} za minutu.")
         }
-        "ℹ️ Send links and search queries in a private chat with me. Commands work here too." => {
+        "ℹ️ Bot is disabled in this group. An admin can enable it with /groupmode on, or message me in a private chat." => {
             Some(
-                "ℹ️ Odkazy a vyhledávací dotazy posílejte v soukromém chatu se mnou. Příkazy fungují i zde.",
+                "ℹ️ Bot je v této skupině vypnutý. Administrátor ho může zapnout příkazem /groupmode on, nebo mi napište do soukromého chatu.",
             )
         }
         "🔒 This track is private or requires signing in, so I cannot download it." => {
@@ -495,6 +495,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "🛑 Kanál <b>{title}</b> přestal odpovídat a byl deaktivován. Odstraňte jej pomocí /pod del.",
             )
         }
+        "👋 Hi! Bot is disabled by default in groups. An admin can enable it with:\n/groupmode on\n\nOnce enabled, commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) will work here." => {
+            Some(
+                "👋 Ahoj! Ve skupinách je bot ve výchozím nastavení vypnutý. Administrátor ho může zapnout příkazem:\n/groupmode on\n\nPoté zde budou fungovat příkazy (např. /trk, /alb) i automatické rozpoznávání hudebních odkazů (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp).",
+            )
+        }
+        "ℹ️ /groupmode only works in groups." => {
+            Some("ℹ️ Příkaz /groupmode funguje pouze ve skupinách.")
+        }
+        "\n/recs — personalized picks\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcast feeds in this chat" => {
+            Some(
+                "\n/recs — osobní doporučení\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcasty v tomto chatu",
+            )
+        }
+        "\n/trk &lt;name or link&gt; — find and download a track (works in groups too)" => Some(
+            "\n/trk &lt;název nebo odkaz&gt; — najít a stáhnout skladbu (funguje i ve skupinách)",
+        ),
+        "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => Some(
+            "Použití: /trk &lt;název skladby nebo odkaz&gt;\nPříklad: /trk Candlemass Solitude",
+        ),
         _ => None,
     }
 }

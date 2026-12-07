@@ -143,11 +143,19 @@ pub async fn execute(ws: WorkerState, job: ClaimedJob) -> anyhow::Result<()> {
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            hb_guard.heartbeat("downloading").await;
+            if !hb_guard.heartbeat(None).await {
+                break;
+            }
         }
     }));
-    let spec = decode_claimed(&job)?;
-    match spec {
+    let spec = match decode_claimed(&job) {
+        Ok(spec) => spec,
+        Err(error) => {
+            guard.finish("failed", Some(&short_error(&error))).await;
+            return Err(error);
+        }
+    };
+    let outcome = match spec {
         JobSpec::Track { request, chat_id } => execute_track(&ws, &guard, request, chat_id).await,
         JobSpec::Album {
             album,
@@ -160,7 +168,11 @@ pub async fn execute(ws: WorkerState, job: ClaimedJob) -> anyhow::Result<()> {
             chat_id,
             card_id,
         } => execute_zip(&ws, &guard, source, id, chat_id, card_id).await,
+    };
+    if let Err(ref error) = outcome {
+        guard.finish("failed", Some(&short_error(error))).await;
     }
+    outcome
 }
 
 /// Best-effort speed sample publication: the manager's rolling mean is global,
@@ -265,8 +277,12 @@ async fn execute_album(
             Ok(delivered) if *delivered > 0 => {
                 publish_speed(ws, db).await;
                 guard.finish("done", None).await;
+                let _ = ws.bot.delete_message(chat, status.id).await;
             }
-            Ok(_) => guard.finish("failed", None).await,
+            Ok(_) => {
+                guard.finish("failed", None).await;
+                let _ = ws.bot.delete_message(chat, status.id).await;
+            }
             Err(error) => {
                 let safe_error = short_error(error);
                 guard.finish("failed", Some(&safe_error)).await;
@@ -276,7 +292,6 @@ async fn execute_album(
             }
         }
     }
-    let _ = ws.bot.delete_message(chat, status.id).await;
     Ok(())
 }
 
@@ -344,8 +359,9 @@ async fn execute_zip(
     let status = match send::send_html(&ws.bot, chat, i18n::album_packing(lang)).await {
         Ok(message) => message,
         Err(error) => {
-            warn!(%error, job_id = %guard.id, "could not create ZIP status message");
-            guard.finish("failed", Some(&error.to_string())).await;
+            let safe_error = short_error(&error);
+            warn!(error = %safe_error, job_id = %guard.id, "could not create ZIP status message");
+            guard.finish("failed", Some(&safe_error)).await;
             return Ok(());
         }
     };
@@ -363,6 +379,9 @@ async fn execute_zip(
     // Inner work returns error text to report (`None` on success). All exit
     // paths converge on the tail cleanup below.
     let failure: Option<String> = async {
+        if guard.cancelled().await {
+            return None;
+        }
         // Resolve first, bounded: the ETA must reflect the real track count.
         let resolved = tokio::time::timeout(Duration::from_secs(20), async {
             let provider: Provider = source
@@ -385,20 +404,27 @@ async fn execute_zip(
                 .iter()
                 .filter_map(|track| track.meta.as_ref()?.duration_secs)
                 .collect();
-            let cached_rows = db.tracks_for_keys(&keys, quality).await?;
+            let mut zip_quality = quality;
+            let mut cached_rows = db.tracks_for_keys(&keys, zip_quality).await?;
+            if cached_rows.is_empty() && zip_quality == 0 {
+                cached_rows = db.tracks_for_keys(&keys, 320).await?;
+                if !cached_rows.is_empty() {
+                    zip_quality = 320;
+                }
+            }
             let cached_map: std::collections::HashMap<_, _> = cached_rows
                 .into_iter()
                 .map(|track| (track.key.clone(), track))
                 .collect();
-            Ok::<_, AppError>((album.title, keys, cached_map, durations))
+            Ok::<_, AppError>((album.title, keys, cached_map, durations, zip_quality))
         })
         .await;
-        let (title, keys, cached_map, durations) = match resolved {
+        let (title, keys, mut cached_map, durations, mut zip_quality) = match resolved {
             Ok(Ok(resolved)) => resolved,
             Ok(Err(error)) => {
                 return Some(i18n::error(
                     lang,
-                    &DownloadError::Internal(error.to_string()),
+                    &DownloadError::Internal(short_error(&error)),
                 ));
             }
             Err(_) => {
@@ -408,6 +434,9 @@ async fn execute_zip(
                 ));
             }
         };
+        if guard.cancelled().await {
+            return None;
+        }
         if cached_map.is_empty() {
             return Some(i18n::album_pack_no_tracks(lang).to_owned());
         }
@@ -417,7 +446,9 @@ async fn execute_zip(
         } else {
             let total: f64 = durations
                 .iter()
-                .filter_map(|&duration| ws.app.manager.estimate_download_secs(duration, quality))
+                .filter_map(|&duration| {
+                    ws.app.manager.estimate_download_secs(duration, zip_quality)
+                })
                 .sum();
             (total > 0.0).then(|| (total / 2.0).max(1.0))
         };
@@ -440,14 +471,46 @@ async fn execute_zip(
                 None
             }
         };
-        let result = tokio::time::timeout(
+        let mut result = tokio::time::timeout(
             Duration::from_secs(10 * 60),
             ws.app
                 .manager
-                .zip_album(&keys, cached_map, quality, hq_cover),
+                .zip_album(&keys, cached_map.clone(), zip_quality, hq_cover, || async {
+                    guard.cancelled().await
+                }),
         )
         .await;
+        if zip_quality == 0
+            && !guard.cancelled().await
+            && let Ok(Err(ref error)) = result
+        {
+            let lower = short_error(error).to_ascii_lowercase();
+            if lower.contains("too large") || lower.contains("no track could be downloaded") {
+                if let Ok(rows_320) = db.tracks_for_keys(&keys, 320).await {
+                    for row in rows_320 {
+                        cached_map.entry(row.key.clone()).or_insert(row);
+                    }
+                }
+                if !cached_map.is_empty() {
+                    zip_quality = 320;
+                    result = tokio::time::timeout(
+                        Duration::from_secs(10 * 60),
+                        ws.app.manager.zip_album(
+                            &keys,
+                            cached_map,
+                            zip_quality,
+                            hq_cover,
+                            || async { guard.cancelled().await },
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
         drop(countdown);
+        if guard.cancelled().await {
+            return None;
+        }
         match result {
             Ok(Ok(outcome)) => {
                 let safe: String = title
@@ -479,23 +542,22 @@ async fn execute_zip(
                         );
                     }
                     Err(error) => {
-                        warn!(%error, job_id = %guard.id, "album ZIP upload failed");
-                        return Some(i18n::error(
-                            lang,
-                            &DownloadError::Internal(error.to_string()),
-                        ));
+                        let safe_error = short_error(&error);
+                        warn!(error = %safe_error, job_id = %guard.id, "album ZIP upload failed");
+                        return Some(i18n::error(lang, &DownloadError::Internal(safe_error)));
                     }
                 }
                 None
             }
             Ok(Err(error)) => {
-                let lower = error.to_string().to_ascii_lowercase();
+                let safe_error = short_error(&error);
+                let lower = safe_error.to_ascii_lowercase();
                 Some(if lower.contains("too large") {
                     i18n::album_pack_too_large(lang, 900)
                 } else if lower.contains("no track could be downloaded") {
                     i18n::album_pack_no_tracks(lang).to_owned()
                 } else {
-                    i18n::error(lang, &DownloadError::Internal(error.to_string()))
+                    i18n::error(lang, &DownloadError::Internal(safe_error))
                 })
             }
             Err(_) => Some(i18n::error(
@@ -514,7 +576,7 @@ async fn execute_zip(
         publish_speed(ws, db).await;
         guard.finish("done", None).await;
     } else {
-        guard.finish("failed", None).await;
+        guard.finish("failed", failure.as_deref()).await;
         if let Some(text) = failure {
             let _ = send::send_html(&ws.bot, chat, text).await;
         }

@@ -28,7 +28,9 @@ fn parse_period(arg: Option<&str>, default: StatsPeriod) -> Option<StatsPeriod> 
 }
 
 fn since_for(period: StatsPeriod) -> i64 {
-    time::unix_now() - period.window_secs().unwrap_or(365 * 86_400)
+    period
+        .window_secs()
+        .map_or(0, |window| time::unix_now() - window)
 }
 
 pub async fn handle_history(
@@ -95,7 +97,7 @@ pub async fn handle_dynamics(
 }
 
 fn dynamics_keyboard(period: StatsPeriod, lang: Lang) -> InlineKeyboardMarkup {
-    let row: Vec<InlineKeyboardButton> = [
+    let buttons: Vec<InlineKeyboardButton> = [
         StatsPeriod::Week,
         StatsPeriod::Month,
         StatsPeriod::ThreeMonths,
@@ -112,7 +114,12 @@ fn dynamics_keyboard(period: StatsPeriod, lang: Lang) -> InlineKeyboardMarkup {
         )
     })
     .collect();
-    InlineKeyboardMarkup::new(vec![row])
+    InlineKeyboardMarkup::new(
+        buttons
+            .chunks(3)
+            .map(<[InlineKeyboardButton]>::to_vec)
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn display_genre(value: &str) -> String {
@@ -244,6 +251,10 @@ pub async fn handle_dynamics_callback(
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
+    if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
+        crate::bot::send::send_html(bot, message.chat.id, i18n::private_only(user.lang)).await?;
+        return Ok(());
+    }
     let user_id = query.from.id.0 as i64;
     send_dynamics(state, bot, message.chat.id, user_id, user.lang, period).await
 }

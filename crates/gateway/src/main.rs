@@ -7,8 +7,8 @@
 //! No nginx, Caddy, Python or Node is involved — just this one small binary.
 
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{FromRequestParts, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, request::Parts};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, serve};
@@ -22,11 +22,29 @@ use tracing::{error, info, warn};
 #[derive(Clone)]
 struct GatewayState {
     client: reqwest::Client,
-    upstream: String,
     upstream_url: String,
     secret: Option<String>,
-    webhook_url: String,
-    secret_configured: bool,
+}
+
+struct VerifiedSecret;
+
+impl FromRequestParts<GatewayState> for VerifiedSecret {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &GatewayState,
+    ) -> Result<Self, Self::Rejection> {
+        let provided = parts
+            .headers
+            .get("x-telegram-bot-api-secret-token")
+            .and_then(|value| value.to_str().ok());
+        if !secret_matches(state.secret.as_deref(), provided) {
+            warn!("rejected webhook request with missing or wrong secret");
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(Self)
+    }
 }
 
 #[derive(Clone)]
@@ -94,14 +112,12 @@ fn secret_matches(expected: Option<&str>, provided: Option<&str>) -> bool {
     }
 }
 
-async fn webhook(State(state): State<GatewayState>, headers: HeaderMap, body: Bytes) -> Response {
-    let provided = headers
-        .get("x-telegram-bot-api-secret-token")
-        .and_then(|value| value.to_str().ok());
-    if !secret_matches(state.secret.as_deref(), provided) {
-        warn!("rejected webhook request with missing or wrong secret");
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn webhook(
+    _verified: VerifiedSecret,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if body.is_empty() || body.len() > 2 * 1024 * 1024 {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -149,18 +165,14 @@ async fn health() -> Response {
     (StatusCode::OK, "{\"status\":\"ok\"}").into_response()
 }
 
-async fn index(State(state): State<GatewayState>) -> Html<String> {
-    Html(format!(
+async fn index() -> Html<&'static str> {
+    Html(
         "<!doctype html><html lang=\"uk\"><meta charset=\"utf-8\">\
          <title>Webhook gateway</title><body>\
          <h1>Webhook gateway</h1>\
-         <p>Endpoint: <code>{}</code></p>\
-         <p>Secret configured: <b>{}</b></p>\
-         <p>Upstream: <code>{}</code></p>\
          <p><a href=\"/healthz\">/healthz</a></p>\
          </body></html>",
-        state.webhook_url, state.secret_configured, state.upstream
-    ))
+    )
 }
 
 /// Plain HTTP: redirect to the canonical HTTPS URL. The browser/Telegram only
@@ -205,13 +217,12 @@ async fn main() -> anyhow::Result<()> {
     let upstream_url = format!("{}{}", cfg.upstream, cfg.path);
     let state = GatewayState {
         client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(3))
             .timeout(std::time::Duration::from_secs(10))
             .build()?,
-        upstream: cfg.upstream.clone(),
         upstream_url,
         secret: cfg.secret.clone(),
-        secret_configured: cfg.secret.is_some(),
-        webhook_url,
     };
 
     // ---- Plain HTTP redirect server (port 80) -----------------------------
@@ -264,7 +275,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         info!("shutdown requested");
-        shutdown_handle.graceful_shutdown(None);
+        shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(15)));
     });
 
     info!(%https_addr, "HTTPS listener up");

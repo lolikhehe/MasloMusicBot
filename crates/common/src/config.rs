@@ -94,6 +94,7 @@ impl Config {
         };
 
         let enabled_providers = parse_providers(
+            "ENABLED_PROVIDERS",
             &env_optional("ENABLED_PROVIDERS").unwrap_or_else(|| "all".to_owned()),
             Provider::ALL.as_slice(),
         )?;
@@ -101,6 +102,7 @@ impl Config {
         // that can be searched anonymously; set SEARCH_PROVIDERS=youtube to
         // pin the old behavior. Spotify is not searchable without OAuth.
         let search_providers = parse_providers(
+            "SEARCH_PROVIDERS",
             &env_optional("SEARCH_PROVIDERS")
                 .unwrap_or_else(|| "youtube,soundcloud,deezer".to_owned()),
             &[
@@ -359,7 +361,7 @@ fn validate_http_url(key: &str, value: &str) -> Result<String> {
     Ok(normalized)
 }
 
-fn parse_providers(value: &str, allowed: &[Provider]) -> Result<HashSet<Provider>> {
+fn parse_providers(env_key: &str, value: &str, allowed: &[Provider]) -> Result<HashSet<Provider>> {
     let mut result = HashSet::new();
     if value.trim().eq_ignore_ascii_case("all") {
         return Ok(allowed.iter().copied().collect());
@@ -370,7 +372,7 @@ fn parse_providers(value: &str, allowed: &[Provider]) -> Result<HashSet<Provider
         .filter(|part| !part.is_empty())
     {
         let provider = Provider::from_str(part)
-            .map_err(|_| anyhow::anyhow!("unknown provider in ENABLED_PROVIDERS: {part}"))?;
+            .map_err(|_| anyhow::anyhow!("unknown provider in {env_key}: {part}"))?;
         if !allowed.contains(&provider) {
             bail!("provider {} is not supported here", provider);
         }
@@ -421,13 +423,14 @@ fn write_restricted_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
     #[cfg(unix)]
     {
         use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
             .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
@@ -504,8 +507,12 @@ mod tests {
 
     #[test]
     fn parses_provider_lists() {
-        let parsed = parse_providers("youtube, soundcloud,spotify", Provider::ALL.as_slice())
-            .expect("providers");
+        let parsed = parse_providers(
+            "ENABLED_PROVIDERS",
+            "youtube, soundcloud,spotify",
+            Provider::ALL.as_slice(),
+        )
+        .expect("providers");
         assert!(parsed.contains(&Provider::YouTube));
         assert!(parsed.contains(&Provider::SoundCloud));
         assert!(parsed.contains(&Provider::Spotify));
@@ -514,7 +521,14 @@ mod tests {
 
     #[test]
     fn search_only_allows_youtube() {
-        assert!(parse_providers("soundcloud", &[Provider::YouTube]).is_err());
+        let err = parse_providers("SEARCH_PROVIDERS", "soundcloud", &[Provider::YouTube])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not supported"));
+        let unknown = parse_providers("SEARCH_PROVIDERS", "unknown_src", &[Provider::YouTube])
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("SEARCH_PROVIDERS"));
     }
 
     #[test]

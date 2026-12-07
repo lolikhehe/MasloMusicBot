@@ -137,10 +137,9 @@ async fn subscribe(
     };
 
     let now = time::unix_now();
-    let before = state.db.count_feeds().await?;
-    let feed_id = state.db.insert_feed(url, &snapshot.title, now).await?;
-    let after = state.db.count_feeds().await?;
-    if after > before && after > MAX_FEEDS_GLOBAL {
+    let feed_title = truncate(&snapshot.title, 200);
+    let (feed_id, created) = state.db.insert_feed(url, &feed_title, now).await?;
+    if created && state.db.count_feeds().await? > MAX_FEEDS_GLOBAL {
         state.db.delete_orphan_feed(feed_id).await?;
         send_html(bot, msg.chat.id, i18n::podcast_limit_global(lang)).await?;
         return Ok(());
@@ -161,7 +160,7 @@ async fn subscribe(
             }
             Some(FeedEpisode {
                 guid: episode_guid(episode),
-                title: episode.title.clone(),
+                title: truncate(&episode.title, 200),
                 url: episode.url.clone(),
                 published_at: episode.published,
             })
@@ -339,11 +338,11 @@ async fn poll_one(
         .map(|episode| (episode_guid(episode), episode))
         .collect();
     let candidate_guids: Vec<String> = candidates.iter().map(|(guid, _)| guid.clone()).collect();
-    let seen = state.db.episode_guids(feed.id, &candidate_guids).await?;
-    let seen: HashSet<&str> = seen.iter().map(String::as_str).collect();
+    let seen_rows = state.db.episode_guids(feed.id, &candidate_guids).await?;
+    let mut seen: HashSet<String> = seen_rows.into_iter().collect();
     let fresh: Vec<(String, &Episode)> = candidates
         .into_iter()
-        .filter(|(guid, _)| !seen.contains(guid.as_str()))
+        .filter(|(guid, _)| seen.insert(guid.clone()))
         .take(MAX_EPISODES_PER_PUSH)
         .collect();
 
@@ -351,13 +350,14 @@ async fn poll_one(
         .iter()
         .map(|(guid, episode)| FeedEpisode {
             guid: guid.clone(),
-            title: episode.title.clone(),
+            title: truncate(&episode.title, 200),
             url: episode.url.clone(),
             published_at: episode.published,
         })
         .collect();
     state.db.insert_episodes(feed.id, &episodes).await?;
-    state
+    let feed_title = truncate(&snapshot.title, 200);
+    if !state
         .db
         .finish_feed(
             feed.id,
@@ -365,15 +365,18 @@ async fn poll_one(
             now.saturating_add(interval),
             0,
             None,
-            &snapshot.title,
+            &feed_title,
             snapshot.etag.as_deref(),
             snapshot.last_modified.as_deref(),
         )
-        .await?;
-    metrics::counter!("music_bot_feed_episodes_total", "value" => episodes.len().to_string())
-        .increment(1);
-    if !fresh.is_empty() {
-        deliver_episodes(state, bot, feed.id, &snapshot.title, &fresh).await;
+        .await?
+    {
+        warn!(feed_id = feed.id, "feed lease lost before finish");
+        return Ok(());
+    }
+    if !episodes.is_empty() {
+        metrics::counter!("music_bot_feed_episodes_total").increment(episodes.len() as u64);
+        deliver_episodes(state, bot, feed.id, &feed_title, &fresh).await;
     }
     Ok(())
 }

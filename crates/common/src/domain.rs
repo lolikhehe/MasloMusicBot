@@ -115,13 +115,15 @@ impl Lang {
         let Some(value) = code.map(str::trim).filter(|s| !s.is_empty()) else {
             return fallback;
         };
-        let prefix2 = value.as_bytes().get(..2);
-        if prefix2.is_some_and(|p| p.eq_ignore_ascii_case(b"uk") || p.eq_ignore_ascii_case(b"ru")) {
+        let primary = value.split(['-', '_']).next().unwrap_or(value);
+        if primary.eq_ignore_ascii_case("uk") || primary.eq_ignore_ascii_case("ru") {
             Self::Uk
-        } else if prefix2.is_some_and(|p| p.eq_ignore_ascii_case(b"en")) {
+        } else if primary.eq_ignore_ascii_case("en") {
             Self::En
         } else {
-            Self::from_code(value).unwrap_or(fallback)
+            Self::from_code(primary)
+                .or_else(|| Self::from_code(value))
+                .unwrap_or(fallback)
         }
     }
 }
@@ -298,6 +300,13 @@ impl TrackMeta {
         let Some(after_prefix) = strip_prefix_case_insensitive(title, artist) else {
             return &self.title;
         };
+        if !after_prefix
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() || SEPARATORS.contains(ch))
+        {
+            return &self.title;
+        }
         let rest = after_prefix
             .trim_start()
             .trim_start_matches(|ch| SEPARATORS.contains(ch))
@@ -887,5 +896,44 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(meta.display_title(), "Artist — Song");
+    }
+
+    #[test]
+    fn stripped_title_requires_separator_or_space_boundary() {
+        let yes = TrackMeta {
+            title: "Yesterday".into(),
+            performer: Some("Yes".into()),
+            ..Default::default()
+        };
+        assert_eq!(yes.stripped_title(), "Yesterday");
+
+        let dash = TrackMeta {
+            title: "Artist - Song".into(),
+            performer: Some("Artist".into()),
+            ..Default::default()
+        };
+        assert_eq!(dash.stripped_title(), "Song");
+
+        let space = TrackMeta {
+            title: "Air — Modular".into(),
+            performer: Some("Air".into()),
+            ..Default::default()
+        };
+        assert_eq!(space.stripped_title(), "Modular");
+    }
+
+    #[test]
+    fn telegram_hint_handles_regional_bcp47_tags() {
+        assert_eq!(
+            Lang::from_telegram_hint(Some("zh-hans"), Lang::En),
+            Lang::Cn
+        );
+        assert_eq!(Lang::from_telegram_hint(Some("de-AT"), Lang::En), Lang::De);
+        assert_eq!(Lang::from_telegram_hint(Some("fr-CA"), Lang::En), Lang::Fr);
+        assert_eq!(Lang::from_telegram_hint(Some("ja-JP"), Lang::En), Lang::Jp);
+        assert_eq!(Lang::from_telegram_hint(Some("cs-CZ"), Lang::En), Lang::Cz);
+        assert_eq!(Lang::from_telegram_hint(Some("be-BY"), Lang::En), Lang::Be);
+        assert_eq!(Lang::from_telegram_hint(Some("nl-BE"), Lang::En), Lang::Nl);
+        assert_eq!(Lang::from_telegram_hint(Some("pl-PL"), Lang::En), Lang::Pl);
     }
 }

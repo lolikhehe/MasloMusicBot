@@ -1,7 +1,7 @@
 //! Command parsing and handlers. Commands are parsed manually so `@botname`
 //! suffixes and admin arguments behave predictably in groups.
 
-use crate::bot::handlers::{escape_html, spawn_download_countdown};
+use crate::bot::handlers::{escape_html, spawn_download_countdown, truncate_escaped_utf16};
 use crate::bot::send::truncate;
 use crate::state::AppState;
 use common::domain::{Lang, Provider};
@@ -9,6 +9,8 @@ use common::error::HandlerResult;
 use common::i18n;
 use providers::key_from_input;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, ParseMode};
@@ -220,8 +222,8 @@ pub enum Command {
 pub fn parse_command(text: &str, bot_username: &str) -> Option<Command> {
     let text = text.trim();
     let rest = text.strip_prefix('/')?;
-    let mut parts = rest.split_whitespace();
-    let head = parts.next()?;
+    let head_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let head = &rest[..head_end];
     let (name, target) = head
         .split_once('@')
         .map(|(name, target)| (name, Some(target)))
@@ -233,7 +235,8 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<Command> {
         return None;
     }
 
-    let args = parts.collect::<Vec<_>>().join(" ");
+    // Preserve newlines and internal whitespace for `/import` and `/broadcast`.
+    let args = rest[head_end..].trim().to_owned();
     let name_lower = name.to_lowercase();
     let command = match name_lower.as_str() {
         "start" => Command::Start,
@@ -448,10 +451,36 @@ pub async fn handle_command(
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
+    let anonymous_group_admin = matches!(command, Command::GroupMode(_))
+        && msg
+            .sender_chat
+            .as_ref()
+            .is_some_and(|chat| chat.id == msg.chat.id);
+    if user.is_bot && !anonymous_group_admin {
+        return Ok(());
+    }
     let user_id = user.id.0 as i64;
     let preferred =
         Lang::from_telegram_hint(user.language_code.as_deref(), state.config.default_lang);
-    let user_record = state.db.ensure_user(user_id, preferred).await?;
+    let user_record = if anonymous_group_admin {
+        common::domain::UserRecord {
+            lang: preferred,
+            quality: 320,
+            search_source: Provider::YouTube,
+            tags_enabled: true,
+            lastfm_user: None,
+            hq_cover: false,
+            lastfm_stats: true,
+            banned: false,
+            genre_analysis: true,
+            album_info: false,
+            audio_format: "auto".to_owned(),
+            normalize_audio: false,
+            auto_delete_hours: None,
+        }
+    } else {
+        state.db.ensure_user(user_id, preferred).await?
+    };
     let lang = user_record.lang;
     let is_admin = state.config.is_admin(user_id);
 
@@ -470,32 +499,10 @@ pub async fn handle_command(
             send_plain(bot, msg.chat.id, text).await?;
         }
         Command::Settings => {
-            let mut body = i18n::settings_title(
-                lang,
-                user_record.quality,
-                lang,
-                user_record.search_source,
-                user_record.tags_enabled,
-                user_record.lastfm_user.as_deref(),
-                user_record.hq_cover,
-                user_record.lastfm_stats,
-                user_record.genre_analysis,
-            );
-            if !state
-                .config
-                .search_providers
-                .contains(&user_record.search_source)
-            {
-                body.push_str("\n\n");
-                body.push_str(i18n::search_source_blocked(lang));
-            }
+            let (body, markup) = crate::bot::callbacks::main_settings_view(state, &user_record);
             bot.send_message(msg.chat.id, body)
                 .parse_mode(ParseMode::Html)
-                .reply_markup(settings_keyboard(
-                    lang,
-                    user_record.quality,
-                    user_record.search_source,
-                ))
+                .reply_markup(markup)
                 .await?;
         }
         Command::Stats => {
@@ -557,7 +564,11 @@ pub async fn handle_command(
                         send_plain(
                             bot,
                             msg.chat.id,
-                            i18n::lastfm_connected_track(lang, value, &title),
+                            i18n::lastfm_connected_track(
+                                lang,
+                                &escape_html(value),
+                                &escape_html(&title),
+                            ),
                         )
                         .await?;
                     }
@@ -576,26 +587,14 @@ pub async fn handle_command(
             }
         },
         Command::Profile(period) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             crate::bot::stats::handle_profile(state, bot, msg, period.as_deref(), &user_record)
                 .await?;
         }
         Command::Collage(args) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             crate::bot::stats::handle_collage(state, bot, msg, args.as_deref(), &user_record)
                 .await?;
         }
         Command::Import(content) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             crate::bot::import::handle_import_args(
                 state,
                 bot,
@@ -606,10 +605,6 @@ pub async fn handle_command(
             .await?;
         }
         Command::GenreStats(args) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             crate::bot::stats::handle_genres(state, bot, msg, args.as_deref(), &user_record)
                 .await?;
         }
@@ -625,10 +620,6 @@ pub async fn handle_command(
             .await?;
         }
         Command::UserStats => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             let stats = state.db.user_stats(user_id).await?;
             send_plain(
                 bot,
@@ -644,24 +635,12 @@ pub async fn handle_command(
             .await?;
         }
         Command::History(arg) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             crate::bot::history::handle_history(state, bot, msg, arg.as_deref(), lang).await?;
         }
         Command::Dynamics(arg) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             crate::bot::history::handle_dynamics(state, bot, msg, arg.as_deref(), lang).await?;
         }
         Command::Digest(arg) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             crate::bot::digest::handle_digest(state, bot, msg, arg.as_deref(), lang).await?;
         }
         Command::Broadcast(text) => {
@@ -674,10 +653,32 @@ pub async fn handle_command(
                 return Ok(());
             };
             let body = crate::bot::handlers::escape_html(text.trim());
-            let targets = state.db.active_user_ids().await?;
+            if body.encode_utf16().count() > 4096 {
+                send_plain(bot, msg.chat.id, i18n::broadcast_usage(lang)).await?;
+                return Ok(());
+            }
+            if state.broadcast_active.swap(true, Ordering::AcqRel) {
+                send_plain(bot, msg.chat.id, i18n::job_already_running(lang)).await?;
+                return Ok(());
+            }
+            struct BroadcastGuard(Arc<AtomicBool>);
+            impl Drop for BroadcastGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let guard = BroadcastGuard(Arc::clone(&state.broadcast_active));
+            let targets = match state.db.active_user_ids().await {
+                Ok(targets) => targets,
+                Err(error) => {
+                    drop(guard);
+                    return Err(error.into());
+                }
+            };
             let bot = bot.clone();
             let admin_chat = msg.chat.id;
             tokio::spawn(async move {
+                let _guard = guard;
                 let mut sent = 0usize;
                 let mut failed = 0usize;
                 let total = targets.len();
@@ -703,10 +704,6 @@ pub async fn handle_command(
             });
         }
         Command::Queue => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             let jobs = state.db.list_jobs(user_id, 10).await?;
             let has_queued = jobs.iter().any(|(_, _, status, _)| status == "queued");
             // ETA from the speed published by the worker; a 3-minute, 192 kbps
@@ -786,6 +783,15 @@ pub async fn handle_command(
                     .or_else(|| m.document().map(|doc| doc.file.id.0.clone()))
             });
             if let Some(file_id) = reply_file_id {
+                if !state.limiter.allow(user_id).await? {
+                    send_plain(
+                        bot,
+                        msg.chat.id,
+                        i18n::rate_limited(lang, state.config.rate_limit_per_min),
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 let Some(cached) = state.db.track_by_file_id(&file_id).await? else {
                     send_plain(bot, msg.chat.id, i18n::convert_reply_no_track(lang)).await?;
                     return Ok(());
@@ -795,6 +801,8 @@ pub async fn handle_command(
                     return Ok(());
                 };
                 state.db.set_audio_format(user_id, &value).await?;
+                let mut convert_user = user_record.clone();
+                convert_user.audio_format = value.clone();
                 let request = common::domain::TrackRequest {
                     key: cached.key.clone(),
                     provider: cached.provider,
@@ -806,7 +814,7 @@ pub async fn handle_command(
                 let secs = cached.meta.duration_secs.and_then(|duration| {
                     state
                         .manager
-                        .estimate_download_secs(duration, user_record.quality)
+                        .estimate_download_secs(duration, convert_user.quality)
                 });
                 let base = i18n::downloading(lang).to_owned();
                 let text = if let Some(secs) = secs {
@@ -832,7 +840,7 @@ pub async fn handle_command(
                     msg.chat.id,
                     request,
                     user_id,
-                    &user_record,
+                    &convert_user,
                 )
                 .await;
                 if let Some(handle) = &countdown {
@@ -972,6 +980,15 @@ pub async fn handle_command(
             crate::bot::recognize::handle_recognize(state, bot, msg, &user_record, user_id).await?;
         }
         Command::Similar => {
+            if !state.limiter.allow(user_id).await? {
+                send_plain(
+                    bot,
+                    msg.chat.id,
+                    i18n::rate_limited(lang, state.config.rate_limit_per_min),
+                )
+                .await?;
+                return Ok(());
+            }
             let reply_file_id = msg.reply_to_message().and_then(|m| {
                 m.audio()
                     .map(|audio| audio.file.id.0.clone())
@@ -1047,6 +1064,15 @@ pub async fn handle_command(
             }
         }
         Command::Artist(name) => {
+            if !state.limiter.allow(user_id).await? {
+                send_plain(
+                    bot,
+                    msg.chat.id,
+                    i18n::rate_limited(lang, state.config.rate_limit_per_min),
+                )
+                .await?;
+                return Ok(());
+            }
             let Some(name) = name
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
@@ -1066,10 +1092,17 @@ pub async fn handle_command(
                         .heard_before(user_id, &keys)
                         .await
                         .unwrap_or_default();
-                    let rows = crate::bot::handlers::search_result_rows(
+                    let rows = match crate::bot::handlers::search_result_rows(
                         state, user_id, &results, &heard, 0,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            let _ = bot.delete_message(msg.chat.id, progress.id).await;
+                            return Err(error.into());
+                        }
+                    };
                     let header = i18n::artist_title(lang, &escape_html(&name));
                     let markup = InlineKeyboardMarkup::new(rows);
                     let edited = bot
@@ -1106,6 +1139,15 @@ pub async fn handle_command(
             }
         }
         Command::Cover => {
+            if !state.limiter.allow(user_id).await? {
+                send_plain(
+                    bot,
+                    msg.chat.id,
+                    i18n::rate_limited(lang, state.config.rate_limit_per_min),
+                )
+                .await?;
+                return Ok(());
+            }
             let reply_file_id = msg.reply_to_message().and_then(|m| {
                 m.audio()
                     .map(|audio| audio.file.id.0.clone())
@@ -1163,6 +1205,10 @@ pub async fn handle_command(
             crate::bot::podcast::handle_podcast(state, bot, msg, lang, args).await?;
         }
         Command::GroupMode(value) => {
+            if msg.chat.is_private() {
+                send_plain(bot, msg.chat.id, i18n::groupmode_private_only(lang)).await?;
+                return Ok(());
+            }
             // The static ADMIN_IDS list is not enough: a group owner/admin must
             // be able to opt the group in. Query Telegram for chat privileges.
             let chat_admin = msg
@@ -1191,11 +1237,17 @@ pub async fn handle_command(
                 .db
                 .set_chat_enabled(msg.chat.id.0, enabled, user_id)
                 .await?;
+            state.set_chat_allowed_cache(msg.chat.id.0, enabled).await;
             send_plain(bot, msg.chat.id, i18n::groupmode_result(lang, enabled)).await?;
         }
         Command::Playlist(query) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
+            if !state.limiter.allow(user_id).await? {
+                send_plain(
+                    bot,
+                    msg.chat.id,
+                    i18n::rate_limited(lang, state.config.rate_limit_per_min),
+                )
+                .await?;
                 return Ok(());
             }
             let Some(query) = query
@@ -1238,9 +1290,13 @@ pub async fn handle_command(
                 .iter()
                 .map(|(id, album)| (id.clone(), album))
                 .collect();
-            state
+            if let Err(error) = state
                 .put_selections(crate::state::selection::ALBUM_REF, user_id, &selection_refs)
-                .await?;
+                .await
+            {
+                let _ = bot.delete_message(msg.chat.id, progress.id).await;
+                return Err(error.into());
+            }
             let header = i18n::playlist_results(
                 lang,
                 &crate::bot::handlers::escape_html(query),
@@ -1262,8 +1318,13 @@ pub async fn handle_command(
             }
         }
         Command::AlbumSearch(query) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
+            if !state.limiter.allow(user_id).await? {
+                send_plain(
+                    bot,
+                    msg.chat.id,
+                    i18n::rate_limited(lang, state.config.rate_limit_per_min),
+                )
+                .await?;
                 return Ok(());
             }
             let Some(query) = query
@@ -1306,9 +1367,13 @@ pub async fn handle_command(
                 .iter()
                 .map(|(id, album)| (id.clone(), album))
                 .collect();
-            state
+            if let Err(error) = state
                 .put_selections(crate::state::selection::ALBUM_REF, user_id, &selection_refs)
-                .await?;
+                .await
+            {
+                let _ = bot.delete_message(msg.chat.id, progress.id).await;
+                return Err(error.into());
+            }
             let keyboard = InlineKeyboardMarkup::new(rows);
             let header =
                 i18n::album_search_results(lang, &crate::bot::handlers::escape_html(query));
@@ -1326,10 +1391,6 @@ pub async fn handle_command(
             }
         }
         Command::TrackSearch(query) => {
-            if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
-                send_plain(bot, msg.chat.id, i18n::private_only(lang)).await?;
-                return Ok(());
-            }
             let Some(query) = query
                 .as_deref()
                 .map(str::trim)
@@ -1418,16 +1479,10 @@ fn is_valid_listenbrainz_username(value: &str) -> bool {
 /// PATCH_NOTES.md outgrew Telegram's 4096-char limit. The final cap is a guard
 /// against oversized future sections (and HTML escaping widening them).
 fn render_changelog(lang: Lang, notes: &str) -> String {
-    const MAX_CHARS: usize = 3900;
     let notes = crate::bot::announce::first_release_block(notes);
     let mut text = i18n::changelog_title(lang).to_owned();
     text.push_str(&escape_html(&notes));
-    if text.chars().count() > MAX_CHARS {
-        let mut cut = truncate(&text, MAX_CHARS - 1);
-        cut.push('…');
-        return cut;
-    }
-    text
+    truncate_escaped_utf16(&text, 3900)
 }
 
 async fn send_plain(
@@ -1453,24 +1508,12 @@ async fn send_plain(
     };
     if let Err(error) = result {
         warn!(%error, "could not send command text; retrying without entities");
-        // The retry keeps the same payload, so an overlong message would fail
-        // again with Api(MessageIsTooLong). Telegram's limit is 4096 UTF-16
-        // units, and astral chars (CJK locales use them) take two units each,
-        // so a plain char count can overshoot: 2040 chars can never exceed
-        // 4096 units.
+        // Drop ParseMode::Html so malformed HTML entities cannot fail the retry.
         const MAX_TEXT_CHARS: usize = 2040;
         let safe = crate::bot::handlers::truncate(&text, MAX_TEXT_CHARS);
-        crate::bot::send::with_retry_after(|| {
-            let mut request = bot.send_message(chat, safe.clone());
-            // Keep the original parse mode: dropping Html here would render an
-            // escaped message's entities literally on the retry.
-            if html {
-                request = request.parse_mode(ParseMode::Html);
-            }
-            request
-        })
-        .await
-        .map(|_| ())?;
+        crate::bot::send::with_retry_after(|| bot.send_message(chat, safe.clone()))
+            .await
+            .map(|_| ())?;
     }
     Ok(())
 }

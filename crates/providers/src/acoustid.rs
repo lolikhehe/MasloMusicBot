@@ -113,13 +113,19 @@ fn parse_fpcalc(json: &str) -> Result<(u32, String), DownloadError> {
     let output: FpcalcOutput = serde_json::from_str(json).map_err(|error| {
         DownloadError::Audio(format!("acoustid: invalid fpcalc output: {error}"))
     })?;
+    let duration = output
+        .duration
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .ok_or_else(|| {
+            DownloadError::Audio("acoustid: fpcalc returned invalid duration".to_owned())
+        })?;
     let fingerprint = output
         .fingerprint
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
             DownloadError::Audio("acoustid: fpcalc returned no fingerprint".to_owned())
         })?;
-    Ok((output.duration.unwrap_or(0.0) as u32, fingerprint))
+    Ok(((duration.min(u32::MAX as f64) as u32).max(1), fingerprint))
 }
 
 /// Parse an AcoustID v2 lookup body into sorted, de-duplicated matches. Kept
@@ -193,16 +199,15 @@ fn parse_lookup(body: &str) -> Result<Vec<AcoustMatch>, DownloadError> {
 fn year_from_recording(recording: &Recording) -> Option<i32> {
     recording
         .releases
-        .first()
-        .and_then(|release| release.date.as_deref())
-        .or_else(|| {
+        .iter()
+        .chain(
             recording
                 .releasegroups
-                .first()
-                .and_then(|group| group.releases.first())
-                .and_then(|release| release.date.as_deref())
-        })
-        .and_then(year_from_date)
+                .iter()
+                .flat_map(|group| group.releases.iter()),
+        )
+        .filter_map(|release| release.date.as_ref().and_then(ReleaseDate::year))
+        .min()
 }
 
 /// AcoustID dates are "YYYY", "YYYY-MM" or "YYYY-MM-DD"; take the leading year.
@@ -236,7 +241,7 @@ fn lookup_form<'a>(
         ("client", api_key),
         ("duration", duration),
         ("fingerprint", fingerprint),
-        ("meta", "recordings releasegroups"),
+        ("meta", "recordings releasegroups releases"),
     ]
 }
 
@@ -287,9 +292,28 @@ struct ReleaseGroup {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ReleaseDate {
+    Str(String),
+    Obj {
+        #[serde(default)]
+        year: Option<i32>,
+    },
+}
+
+impl ReleaseDate {
+    fn year(&self) -> Option<i32> {
+        match self {
+            Self::Str(s) => year_from_date(s),
+            Self::Obj { year } => year.filter(|y| (1900..=2100).contains(y)),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct Release {
     #[serde(default)]
-    date: Option<String>,
+    date: Option<ReleaseDate>,
 }
 
 #[cfg(test)]
@@ -305,7 +329,7 @@ mod tests {
                 ("client", "KEY"),
                 ("duration", "123"),
                 ("fingerprint", "AQADtGabc"),
-                ("meta", "recordings releasegroups"),
+                ("meta", "recordings releasegroups releases"),
             ]
         );
         let request = reqwest::Client::new()

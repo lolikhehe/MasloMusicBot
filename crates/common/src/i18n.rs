@@ -108,13 +108,18 @@ pub fn help(lang: Lang, is_admin: bool) -> String {
         )
     );
     if is_admin {
-        lformat!(
-            lang,
-            "{base}\n\n<b>Admin</b>\n/stats — counters\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;key or url&gt;\n/broadcast &lt;text&gt; — one-off notice to all known users",
-            base = base
-        )
+        match lang {
+            Lang::Uk => format!(
+                "{base}\n\n<b>Адмін</b>\n/stats — лічильники\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;ключ або url&gt;\n/broadcast &lt;текст&gt; — одноразова розсилка всім відомим користувачам"
+            ),
+            other => lformat!(
+                other,
+                "{base}\n\n<b>Admin</b>\n/stats — counters\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;key or url&gt;\n/broadcast &lt;text&gt; — one-off notice to all known users",
+                base = base
+            ),
+        }
     } else {
-        base.to_owned()
+        base
     }
 }
 
@@ -866,8 +871,24 @@ pub fn rate_limited(lang: Lang, per_minute: u32) -> String {
 pub fn private_only(lang: Lang) -> &'static str {
     pick(
         lang,
-        "ℹ️ Send links and search queries in a private chat with me. Commands work here too.",
-        "ℹ️ Надсилайте посилання та пошукові запити в приватному чаті. Команди працюють і тут.",
+        "ℹ️ Bot is disabled in this group. An admin can enable it with /groupmode on, or message me in a private chat.",
+        "ℹ️ Бот у цій групі вимкнено. Адміністратор може увімкнути його командою /groupmode on, або напишіть мені в приватний чат.",
+    )
+}
+
+pub fn group_added_welcome(lang: Lang) -> &'static str {
+    pick(
+        lang,
+        "👋 Hi! Bot is disabled by default in groups. An admin can enable it with:\n/groupmode on\n\nOnce enabled, commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) will work here.",
+        "👋 Привіт! За замовчуванням у групах бот вимкнено. Адміністратор може увімкнути його командою:\n/groupmode on\n\nПісля цього тут працюватимуть команди (наприклад /trk, /alb) та автопідхоплення музичних посилань (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp).",
+    )
+}
+
+pub fn groupmode_private_only(lang: Lang) -> &'static str {
+    pick(
+        lang,
+        "ℹ️ /groupmode only works in groups.",
+        "ℹ️ Команда /groupmode працює лише в групах.",
     )
 }
 
@@ -1569,7 +1590,7 @@ pub fn profile_summary(
 }
 
 pub fn collage_generating(lang: Lang) -> &'static str {
-    pick(lang, "🎨 Generating collage…", "🎨 Generating колаж…")
+    pick(lang, "🎨 Generating collage…", "🎨 Генерую колаж…")
 }
 
 pub fn collage_failed(lang: Lang) -> &'static str {
@@ -2454,6 +2475,18 @@ mod tests {
             assert!(!recs_basis(lang, 0).is_empty(), "{lang:?}");
             let seven = recs_basis(lang, 7);
             assert!(seven.contains('7'), "{lang:?}: {seven}");
+        }
+    }
+
+    #[test]
+    fn group_messages_mention_groupmode_without_misleading_copy() {
+        for lang in Lang::ALL {
+            let blocked = private_only(lang);
+            assert!(blocked.contains("/groupmode on"), "{lang:?}: {blocked}");
+            assert!(!blocked.contains("Commands work here too"), "{lang:?}");
+            let welcome = group_added_welcome(lang);
+            assert!(welcome.contains("/groupmode on"), "{lang:?}: {welcome}");
+            assert!(!groupmode_private_only(lang).is_empty(), "{lang:?}");
         }
     }
 }

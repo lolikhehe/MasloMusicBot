@@ -30,7 +30,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && curl -fSL "https://github.com/lolikhehe/yt-dlprs-maslo/archive/${YTDLPRS_REV}.tar.gz" \
       | tar -xz --strip-components=1 \
- && cargo build --release --locked --bin ytdlprs
+ && cargo build --release --locked --bin ytdlprs \
+ && strip /ytdlprs/target/release/ytdlprs
 
 # ---------- Minimal audio-only ffmpeg + static fpcalc ----------
 FROM debian:bookworm-slim AS ffmpeg-builder
@@ -113,9 +114,14 @@ RUN mkdir -p /data /var/lib/telegram-bot-api \
     'API_PID=$!' \
     '/usr/local/bin/music-bot "$@" &' \
     'BOT_PID=$!' \
-    'trap '\''kill -TERM "$BOT_PID" "$API_PID" 2>/dev/null || true'\'' INT TERM' \
+    'trap '\''kill -TERM "$BOT_PID" 2>/dev/null || true'\'' INT TERM' \
+    'set +e' \
     'wait "$BOT_PID"' \
     'RC=$?' \
+    'while kill -0 "$BOT_PID" 2>/dev/null; do' \
+    '  wait "$BOT_PID"' \
+    '  RC=$?' \
+    'done' \
     'kill -TERM "$API_PID" 2>/dev/null || true' \
     'wait "$API_PID" 2>/dev/null || true' \
     'exit "$RC"' \

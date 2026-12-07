@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n                 COUNT(*)::BIGINT AS playcount,\n                 COUNT(DISTINCT l.track_key)::BIGINT AS tracks,\n                 COUNT(DISTINCT NULLIF(BTRIM(t.album), ''))::BIGINT AS albums,\n                 COUNT(DISTINCT NULLIF(BTRIM(l.performer), ''))::BIGINT AS artists\n             FROM listens l\n             LEFT JOIN (\n                 SELECT DISTINCT ON (track_key) track_key, album\n                 FROM tracks\n                 ORDER BY track_key, last_used_at DESC\n             ) t ON t.track_key = l.track_key\n             WHERE l.user_id = $1",
+  "query": "SELECT\n                 COUNT(*)::BIGINT AS playcount,\n                 COUNT(DISTINCT l.track_key)::BIGINT AS tracks,\n                 COUNT(DISTINCT NULLIF(BTRIM(t.album), ''))::BIGINT AS albums,\n                 COUNT(DISTINCT NULLIF(BTRIM(l.performer), ''))::BIGINT AS artists\n             FROM listens l\n             LEFT JOIN LATERAL (\n                 SELECT album\n                 FROM tracks t\n                 WHERE t.track_key = l.track_key\n                 ORDER BY t.last_used_at DESC\n                 LIMIT 1\n             ) t ON true\n             WHERE l.user_id = $1",
   "describe": {
     "columns": [
       {
@@ -40,5 +40,5 @@
       null
     ]
   },
-  "hash": "35ba2b7a21085d61563a1a816d9df5d2952aa69ed37e64a3993fa3ac9d6a7822"
+  "hash": "44e7446e603b7c5954463ef20dfc22f93a10f83e7d6db347fb0aa3182ccea289"
 }

@@ -214,9 +214,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "⏳ Too many requests. Limit: {per_minute} per minute." => {
             Some("⏳ Te veel verzoeken. Limiet: {per_minute} per minuut.")
         }
-        "ℹ️ Send links and search queries in a private chat with me. Commands work here too." => {
+        "ℹ️ Bot is disabled in this group. An admin can enable it with /groupmode on, or message me in a private chat." => {
             Some(
-                "ℹ️ Stuur links en zoekopdrachten in een privéchat met mij. Commando's werken hier ook.",
+                "ℹ️ De bot is uitgeschakeld in deze groep. Een admin kan hem inschakelen met /groupmode on, of stuur mij een privébericht.",
             )
         }
         "🔒 This track is private or requires signing in, so I cannot download it." => {
@@ -494,6 +494,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             Some(
                 "🛑 Feed <b>{title}</b> reageert niet meer en is uitgeschakeld. Verwijder het met /pod del.",
             )
+        }
+        "👋 Hi! Bot is disabled by default in groups. An admin can enable it with:\n/groupmode on\n\nOnce enabled, commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) will work here." => {
+            Some(
+                "👋 Hoi! Standaard staat de bot uit in groepen. Een beheerder kan hem inschakelen met:\n/groupmode on\n\nDaarna werken opdrachten (zoals /trk, /alb) en automatische muzieklinks (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) hier ook.",
+            )
+        }
+        "ℹ️ /groupmode only works in groups." => Some("ℹ️ /groupmode werkt alleen in groepen."),
+        "\n/recs — personalized picks\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcast feeds in this chat" => {
+            Some(
+                "\n/recs — persoonlijke aanbevelingen\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcasts in deze chat",
+            )
+        }
+        "\n/trk &lt;name or link&gt; — find and download a track (works in groups too)" => {
+            Some("\n/trk &lt;naam of link&gt; — nummer zoeken en downloaden (werkt ook in groepen)")
+        }
+        "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => {
+            Some("Gebruik: /trk &lt;nummer of link&gt;\nVoorbeeld: /trk Candlemass Solitude")
         }
         _ => None,
     }

@@ -30,12 +30,23 @@ pub async fn serve(
 
     // The task runs for the lifetime of the process; the dispatcher owns shutdown.
     tokio::spawn(async move {
+        let mut accept_backoff = Duration::from_millis(50);
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                continue;
+            let (mut socket, _) = match listener.accept().await {
+                Ok(pair) => {
+                    accept_backoff = Duration::from_millis(50);
+                    pair
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "health listener accept error");
+                    tokio::time::sleep(accept_backoff).await;
+                    accept_backoff = (accept_backoff * 2).min(Duration::from_secs(1));
+                    continue;
+                }
             };
-            let Ok(permit) = conn_sem.clone().acquire_owned().await else {
-                return;
+            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                drop(socket);
+                continue;
             };
             let db = db.clone();
             let handle = handle.clone();
@@ -74,7 +85,11 @@ async fn respond(
 
     let (status, content_type, body): (&str, &str, Cow<'static, str>) = match path {
         "/healthz" => {
-            if ready.load(Ordering::Relaxed) && db.ping().await {
+            let db_ok = ready.load(Ordering::Relaxed)
+                && tokio::time::timeout(Duration::from_secs(2), db.ping())
+                    .await
+                    .unwrap_or(false);
+            if db_ok {
                 (
                     "200 OK",
                     "application/json",

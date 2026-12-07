@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE selections SET expires_at = $1 WHERE id = 'sel-expired'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f0a6d0262a1b37dd7feea0f77cbebb3520444f98ab209faeeb3b15c125ac9cae"
+}

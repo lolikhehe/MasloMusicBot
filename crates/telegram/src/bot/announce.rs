@@ -31,10 +31,19 @@ pub(crate) fn first_release_block(notes: &str) -> String {
         .next()
         .unwrap_or(&normalized)
         .trim();
-    if first.chars().count() <= 3900 {
+    if first.encode_utf16().count() <= 3900 {
         return first.to_owned();
     }
-    let mut cut: String = first.chars().take(3900).collect();
+    let mut units = 0usize;
+    let mut cut = String::with_capacity(first.len().min(3900 * 2 + 3));
+    for ch in first.chars() {
+        let len = ch.len_utf16();
+        if units + len > 3899 {
+            break;
+        }
+        units += len;
+        cut.push(ch);
+    }
     cut.push('…');
     cut
 }
@@ -65,14 +74,17 @@ pub async fn announce_update(bot: &Bot, state: &AppState) -> AppResult<()> {
         return Ok(());
     }
 
-    // The caller times this out: a truncated loop must not re-PM early users on restart.
-    state.db.set_meta(ANNOUNCED_VERSION_KEY, VERSION).await?;
+    // Atomic CAS: only one booting replica claims the broadcast for VERSION.
+    if !state.db.claim_announced_version(VERSION).await? {
+        return Ok(());
+    }
 
     let users = state.db.active_user_ids().await?;
     let notes = first_release_block(PATCH_NOTES);
     let notes = std::sync::Arc::new(notes);
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
     let mut pace = tokio::time::interval(SEND_DELAY);
+    pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tasks = tokio::task::JoinSet::new();
     let mut sent = 0usize;
     let mut failed = 0usize;

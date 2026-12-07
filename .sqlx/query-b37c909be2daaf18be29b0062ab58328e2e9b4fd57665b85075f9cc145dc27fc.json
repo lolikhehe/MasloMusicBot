@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH user_listens AS (\n                   SELECT track_key, title, performer, genres\n                   FROM listens\n                   WHERE user_id = $1 AND created_at >= $2\n               ),\n               counts AS (\n                   SELECT COUNT(*)::BIGINT AS listens,\n                          COUNT(DISTINCT track_key)::BIGINT AS tracks\n                   FROM user_listens\n               ),\n               top_genres AS (\n                   SELECT g.genre, COUNT(*)::BIGINT AS listens\n                   FROM user_listens l\n                   CROSS JOIN LATERAL jsonb_array_elements_text(l.genres) AS g(genre)\n                   GROUP BY g.genre\n                   ORDER BY listens DESC, g.genre ASC\n                   LIMIT 5\n               ),\n               top_tracks AS (\n                   SELECT title, performer, COUNT(*)::BIGINT AS listens\n                   FROM user_listens\n                   GROUP BY title, performer\n                   ORDER BY listens DESC, title ASC\n                   LIMIT 5\n               )\n               SELECT\n                   c.listens,\n                   c.tracks,\n                   COALESCE(\n                       (SELECT jsonb_agg(jsonb_build_array(genre, listens) ORDER BY listens DESC, genre ASC)\n                        FROM top_genres),\n                       '[]'::jsonb\n                   ) AS \"genres!\",\n                   COALESCE(\n                       (SELECT jsonb_agg(jsonb_build_array(title, performer, listens) ORDER BY listens DESC, title ASC)\n                        FROM top_tracks),\n                       '[]'::jsonb\n                   ) AS \"top_tracks!\"\n               FROM counts c",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "listens",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "tracks",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "genres!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "top_tracks!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b37c909be2daaf18be29b0062ab58328e2e9b4fd57665b85075f9cc145dc27fc"
+}

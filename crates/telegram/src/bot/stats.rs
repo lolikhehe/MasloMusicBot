@@ -4,6 +4,7 @@
 //! no ListenBrainz account is linked or ListenBrainz has no data for the period.
 
 use crate::bot::handlers::escape_html;
+use crate::bot::send;
 use crate::state::AppState;
 use common::domain::{Lang, UserRecord};
 use common::error::HandlerResult;
@@ -49,8 +50,7 @@ async fn context(
 ) -> Result<Option<Context>, BoxError> {
     let lang = user.lang;
     if !user.lastfm_stats {
-        bot.send_message(chat, i18n::lastfm_stats_disabled(lang))
-            .await?;
+        send::send_html(bot, chat, i18n::lastfm_stats_disabled(lang)).await?;
         return Ok(None);
     }
     let nick = user
@@ -167,8 +167,7 @@ pub async fn handle_collage_menu_callback(
     };
     // Group opt-in gate, same as the /profile, /collage and genre command paths.
     if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
-        bot.send_message(message.chat.id, i18n::private_only(user.lang))
-            .await?;
+        send::send_html(bot, message.chat.id, i18n::private_only(user.lang)).await?;
         return Ok(());
     }
     let markup = match kind {
@@ -238,8 +237,7 @@ pub async fn handle_profile(
             let (local_summary, local_top) =
                 local_profile_and_top(state, user_id, period, &fallback_name).await?;
             if local_summary.playcount == 0 {
-                bot.send_message(msg.chat.id, i18n::lastfm_not_connected(lang))
-                    .await?;
+                send::send_html(bot, msg.chat.id, i18n::lastfm_not_connected(lang)).await?;
                 return Ok(());
             }
             (local_summary, local_top)
@@ -305,23 +303,34 @@ pub async fn handle_collage(
         return Ok(());
     };
     let tokens: Vec<&str> = arg.unwrap_or("").split_whitespace().collect();
-    let kind = tokens
-        .first()
-        .and_then(|value| StatsKind::parse(value))
-        .unwrap_or(StatsKind::Tracks);
-    let grid = tokens
-        .get(1)
-        .and_then(|value| parse_grid(value))
-        .unwrap_or(5);
-    let period = tokens
-        .get(2)
-        .and_then(|value| StatsPeriod::parse(value))
-        .unwrap_or(StatsPeriod::ThreeMonths);
     if tokens.is_empty() || tokens.len() > 3 {
-        bot.send_message(msg.chat.id, i18n::collage_usage(lang))
-            .await?;
+        send::send_html(bot, msg.chat.id, i18n::collage_usage(lang)).await?;
         return Ok(());
     }
+    let Some(kind) = tokens.first().and_then(|value| StatsKind::parse(value)) else {
+        send::send_html(bot, msg.chat.id, i18n::collage_usage(lang)).await?;
+        return Ok(());
+    };
+    let grid = match tokens.get(1) {
+        Some(value) => match parse_grid(value) {
+            Some(grid) => grid,
+            None => {
+                send::send_html(bot, msg.chat.id, i18n::collage_usage(lang)).await?;
+                return Ok(());
+            }
+        },
+        None => 5,
+    };
+    let period = match tokens.get(2) {
+        Some(value) => match StatsPeriod::parse(value) {
+            Some(period) => period,
+            None => {
+                send::send_html(bot, msg.chat.id, i18n::collage_usage(lang)).await?;
+                return Ok(());
+            }
+        },
+        None => StatsPeriod::ThreeMonths,
+    };
     send_collage(state, bot, msg.chat.id, &context, kind, grid, period).await
 }
 
@@ -389,11 +398,10 @@ async fn send_collage(
     let download_semaphore = Arc::new(Semaphore::new(COVER_PARALLELISM));
 
     let spawn_download = |downloads: &mut JoinSet<Option<(String, Vec<u8>)>>, url: String| {
-        let client = state.http.clone();
         let semaphore = download_semaphore.clone();
         downloads.spawn(async move {
             let _permit = semaphore.acquire().await.ok()?;
-            let bytes = http::fetch_bytes(&client, &url, MAX_COVER_BYTES).await?;
+            let bytes = http::fetch_public_bytes(&url, MAX_COVER_BYTES).await?;
             // Empty/1x1 responses are not useful covers; let the cell fall
             // back to the plain dark placeholder.
             if bytes.len() <= 512 {
@@ -587,7 +595,9 @@ fn genre_keyboard(bars: u8, period: StatsPeriod, lang: Lang) -> InlineKeyboardMa
         )
     })
     .collect();
-    InlineKeyboardMarkup::new(vec![row, periods])
+    let mut rows = vec![row];
+    rows.extend(periods.chunks(3).map(<[InlineKeyboardButton]>::to_vec));
+    InlineKeyboardMarkup::new(rows)
 }
 
 fn genre_display(value: &str) -> String {
@@ -620,8 +630,7 @@ pub async fn handle_genres(
     let user_id = from.id.0 as i64;
     let lang = user.lang;
     if !user.genre_analysis {
-        bot.send_message(msg.chat.id, i18n::genre_chart_disabled(lang))
-            .await?;
+        send::send_html(bot, msg.chat.id, i18n::genre_chart_disabled(lang)).await?;
         return Ok(());
     }
     let tokens: Vec<&str> = arg.unwrap_or("").split_whitespace().collect();
@@ -629,8 +638,7 @@ pub async fn handle_genres(
         .iter()
         .any(|value| value.parse::<u8>().is_err() && StatsPeriod::parse(value).is_none());
     if invalid || tokens.len() > 2 {
-        bot.send_message(msg.chat.id, i18n::genre_chart_usage_period(lang))
-            .await?;
+        send::send_html(bot, msg.chat.id, i18n::genre_chart_usage_period(lang)).await?;
         return Ok(());
     }
     let bars = tokens
@@ -656,8 +664,7 @@ async fn send_genre_chart(
 ) -> HandlerResult {
     let lang = user.lang;
     if !user.genre_analysis {
-        bot.send_message(chat, i18n::genre_chart_disabled(lang))
-            .await?;
+        send::send_html(bot, chat, i18n::genre_chart_disabled(lang)).await?;
         return Ok(());
     }
     // `Overall` has no window: use epoch, not "now" (which filters out every
@@ -745,8 +752,7 @@ pub async fn handle_genre_chart_callback(
     };
     // Group opt-in gate, same as the collage callback and the /genres command.
     if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
-        bot.send_message(message.chat.id, i18n::private_only(user.lang))
-            .await?;
+        send::send_html(bot, message.chat.id, i18n::private_only(user.lang)).await?;
         return Ok(());
     }
     send_genre_chart(
@@ -776,8 +782,7 @@ pub async fn handle_collage_callback(
     };
     // Group opt-in gate, same as the /profile and /collage command path.
     if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
-        bot.send_message(message.chat.id, i18n::private_only(user.lang))
-            .await?;
+        send::send_html(bot, message.chat.id, i18n::private_only(user.lang)).await?;
         return Ok(());
     }
     let Some(context) = context(bot, message.chat.id, query.from.id.0 as i64, user).await? else {

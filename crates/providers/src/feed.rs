@@ -100,6 +100,9 @@ impl FeedClient {
         // feedburner); chained redirects are rejected instead of followed.
         let mut current = url.to_owned();
         for _ in 0..=1 {
+            if !url_resolves_public(&current).await {
+                return Err(FeedError::Network);
+            }
             let mut request = self.client.get(&current);
             if let Some(etag) = etag {
                 request = request.header(reqwest::header::IF_NONE_MATCH, etag);
@@ -248,7 +251,7 @@ fn episode_from_entry(entry: &Entry) -> Option<Episode> {
 fn pick_url(entry: &Entry) -> Option<String> {
     let mut first_http: Option<&str> = None;
     for link in &entry.links {
-        if !is_http(&link.href) {
+        if !url_is_public(&link.href) {
             continue;
         }
         let audio = link.rel.as_deref() == Some("enclosure")
@@ -267,7 +270,7 @@ fn pick_url(entry: &Entry) -> Option<String> {
     for media in &entry.media {
         for content in &media.content {
             if let Some(url) = &content.url
-                && matches!(url.scheme(), "http" | "https")
+                && url_is_public(url.as_str())
             {
                 let audio = content
                     .content_type
@@ -287,10 +290,6 @@ fn pick_url(entry: &Entry) -> Option<String> {
         .or_else(|| first_media_http.map(|u| u.as_str().to_owned()))
 }
 
-fn is_http(url: &str) -> bool {
-    matches!(Url::parse(url), Ok(parsed) if matches!(parsed.scheme(), "http" | "https"))
-}
-
 /// Reject URLs that would let a feed owner reach internal services from the
 /// bot's docker network. Feeds are polled in the background, so one accepted
 /// internal URL becomes a persistent probe.
@@ -305,6 +304,15 @@ pub fn url_is_public(u: &str) -> bool {
         return false;
     };
     let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    // Url serialises IPv6 hosts with brackets; strip them before IP parsing.
+    let ip_host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = ip_host.parse::<IpAddr>() {
+        return !ip_is_private(ip);
+    }
     const BLOCKED_HOSTS: &[&str] = &[
         "postgres",
         "bot",
@@ -315,36 +323,86 @@ pub fn url_is_public(u: &str) -> bool {
         "gateway",
         "host.docker.internal",
     ];
-    if host == "localhost"
+    if host.is_empty()
+        || !host.contains('.')
+        || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
-        || BLOCKED_HOSTS.contains(&host.as_str())
+        || host.ends_with(".internal")
+        || BLOCKED_HOSTS.contains(&host)
     {
         return false;
     }
-    // Url serialises IPv6 hosts with brackets; strip them before IP parsing.
+    true
+}
+
+/// Resolve `raw` via DNS and verify none of its addresses are private/internal.
+/// Mitigates DNS rebinding / internal CNAME targets at request time.
+pub async fn url_resolves_public(raw: &str) -> bool {
+    if !url_is_public(raw) {
+        return false;
+    }
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
     let ip_host = host
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(&host);
-    if ip_host.parse::<IpAddr>().is_ok_and(ip_is_private) {
-        return false;
+        .unwrap_or(host);
+    if let Ok(ip) = ip_host.parse::<IpAddr>() {
+        return !ip_is_private(ip);
     }
-    // shortcut: DNS-rebinding not covered, acceptable for a bot feed poller
-    true
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    let Ok(Ok(addrs)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((ip_host, port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if ip_is_private(addr.ip()) {
+            return false;
+        }
+    }
+    saw_any
 }
 
 fn ip_is_private(ip: IpAddr) -> bool {
     fn v4_internal(v4: std::net::Ipv4Addr) -> bool {
-        v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        let o = v4.octets();
+        v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || v4.is_broadcast()
+            || v4.is_documentation()
+            || o[0] == 0
+            || (o[0] == 100 && (64..=127).contains(&o[1]))
+            || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+            || (o[0] == 198 && (18..=19).contains(&o[1]))
+            || o[0] >= 224
     }
     match ip {
         IpAddr::V4(v4) => v4_internal(v4),
         IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let is_nat64 = s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0];
             v6.is_loopback()
                 || v6.is_unicast_link_local()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
+                || v6.is_multicast()
+                || is_nat64
                 || v6.to_ipv4().is_some_and(v4_internal)
         }
     }

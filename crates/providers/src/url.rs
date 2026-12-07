@@ -64,24 +64,30 @@ fn http_url(raw: &str) -> Option<Url> {
     {
         return Some(url);
     }
-    // Otherwise scan for the first embedded http(s) URL — users paste links
+    // Otherwise scan for the earliest embedded http(s) URL — users paste links
     // inside prose ("listen to https://youtu.be/xyz please").
-    for marker in ["https://", "http://"] {
-        let mut search_from = 0usize;
-        while let Some(found) = raw[search_from..].find(marker) {
-            let start = search_from + found;
-            let candidate = raw[start..]
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .trim_end_matches([
-                    '.', ',', ';', ':', '!', '?', ')', ']', '}', '<', '>', '"', '\'', '»', '〉',
-                ]);
-            if let Ok(url) = Url::parse(candidate) {
-                return Some(url);
-            }
-            search_from = start + marker.len();
+    let mut search_from = 0usize;
+    while search_from < raw.len() {
+        let rest = &raw[search_from..];
+        let next = ["https://", "http://"]
+            .into_iter()
+            .filter_map(|marker| rest.find(marker).map(|pos| (pos, marker.len())))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((rel, marker_len)) = next else {
+            break;
+        };
+        let start = search_from + rel;
+        let candidate = raw[start..]
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([
+                '.', ',', ';', ':', '!', '?', ')', ']', '}', '<', '>', '"', '\'', '»', '〉',
+            ]);
+        if let Ok(url) = Url::parse(candidate) {
+            return Some(url);
         }
+        search_from = start + marker_len;
     }
     None
 }
@@ -174,7 +180,9 @@ fn parse_soundcloud(url: &Url, host: &str) -> ParsedInput {
             url: Some(url.as_str().to_owned()),
             title: None,
         })
-    } else if path.split('/').filter(|part| !part.is_empty()).count() == 1 {
+    } else if host != "on.soundcloud.com"
+        && path.split('/').filter(|part| !part.is_empty()).count() == 1
+    {
         // A bare profile is not directly downloadable.
         ParsedInput::Unsupported("SoundCloud profile URL is not a track".to_owned())
     } else {
@@ -261,7 +269,9 @@ fn parse_apple(url: &Url) -> ParsedInput {
         .map(|segments| segments.filter(|part| !part.is_empty()).collect())
         .unwrap_or_default();
 
-    if let Some(track_id) = query_value(url, "i").filter(|id| !id.is_empty()) {
+    if let Some(track_id) = query_value(url, "i")
+        .filter(|id| (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+    {
         return external_track(Provider::AppleMusic, &track_id);
     }
     if let Some(id) = segments

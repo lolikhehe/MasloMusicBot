@@ -51,21 +51,34 @@ fn compute_gain_sync(path: &Path, target_lufs: f64, max_true_peak_dbtp: f64) -> 
         .ok()?;
     let mut format = probed.format;
 
-    let track = format.default_track()?;
-    let track_id = track.id;
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .ok()?;
+    let mut selected = None;
+    if let Some(track) = format.default_track()
+        && let Ok(decoder) =
+            symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+    {
+        selected = Some((track.id, decoder));
+    } else {
+        for track in format.tracks() {
+            if let Ok(decoder) = symphonia::default::get_codecs()
+                .make(&track.codec_params, &DecoderOptions::default())
+            {
+                selected = Some((track.id, decoder));
+                break;
+            }
+        }
+    }
+    let (track_id, mut decoder) = selected?;
 
     let mut meter: Option<EbuR128> = None;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut channels = 0_u32;
+    let mut sample_rate = 0_u32;
 
     loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(Error::IoError(ref err)) if err.kind() == ErrorKind::UnexpectedEof => break,
-            Err(Error::ResetRequired) => break,
+            Err(Error::ResetRequired) => return None,
             Err(_) => return None,
         };
 
@@ -91,10 +104,14 @@ fn compute_gain_sync(path: &Path, target_lufs: f64, max_true_peak_dbtp: f64) -> 
             continue;
         }
 
+        let pkt_channels = u32::try_from(ch_count).ok()?;
         if meter.is_none() {
-            channels = u32::try_from(ch_count).ok()?;
-            meter = EbuR128::new(channels, spec.rate, Mode::I | Mode::TRUE_PEAK).ok();
+            channels = pkt_channels;
+            sample_rate = spec.rate;
+            meter = EbuR128::new(channels, sample_rate, Mode::I | Mode::TRUE_PEAK).ok();
             meter.as_ref()?;
+        } else if pkt_channels != channels || spec.rate != sample_rate {
+            return None;
         }
 
         let needed_samples = frames * ch_count;

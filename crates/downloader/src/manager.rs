@@ -1,7 +1,9 @@
 //! Cold-path orchestration: metadata resolution, in-flight deduplication,
 //! bounded downloads, cover/tag preparation and cache recording.
 
-use crate::zip::{MAX_ZIP_BYTES, ZipOutcome, ZipWriter, exceeds_track_cap, zip_entry_name};
+use crate::zip::{
+    AsyncTempDir, MAX_ZIP_BYTES, ZipOutcome, ZipWriter, exceeds_track_cap, zip_entry_name,
+};
 use audio;
 use common::config::Config;
 use common::domain::{
@@ -17,10 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::Db;
-use tempfile::TempDir;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Clone)]
 pub struct PreparedAudio {
@@ -31,7 +32,7 @@ pub struct PreparedAudio {
     /// Small (<200 KB) cover for Telegram's `thumbnail` parameter.
     pub thumb_path: Option<PathBuf>,
     /// Holds the temporary directory alive until the audio file is consumed.
-    _dir: Arc<TempDir>,
+    _dir: Arc<AsyncTempDir>,
     /// Keeps the singleflight entry alive until this audio (and every waiter's
     /// clone) is dropped, i.e. after the file id has been recorded.
     _inflight_guard: Option<Arc<InflightGuard>>,
@@ -106,7 +107,7 @@ pub async fn postprocess_audio(
         .unwrap_or("audio");
     let target = prepared
         .audio_path
-        .with_file_name(format!("{stem}.processed.{extension}"));
+        .with_file_name(format!("{stem}.{}.{extension}", uuid::Uuid::new_v4()));
 
     let threads_arg = ffmpeg_threads.max(1).to_string();
     let mut command = tokio::process::Command::new(ffmpeg_path);
@@ -148,17 +149,26 @@ pub async fn postprocess_audio(
                     .await
                     .is_ok_and(|metadata| metadata.len() > 0) =>
         {
+            audio::tag_audio(
+                target.clone(),
+                prepared.meta.clone(),
+                prepared.cover_path.clone(),
+            )
+            .await;
             prepared.audio_path = target;
             metrics::counter!("music_bot_audio_postprocessed_total").increment(1);
         }
         Ok(Ok(output)) => {
+            let _ = tokio::fs::remove_file(&target).await;
             let stderr = String::from_utf8_lossy(&output.stderr);
             warn!(error = %stderr.trim(), "ffmpeg post-processing failed; keeping original audio");
         }
         Ok(Err(error)) => {
+            let _ = tokio::fs::remove_file(&target).await;
             warn!(%error, "could not spawn ffmpeg; keeping original audio");
         }
         Err(_) => {
+            let _ = tokio::fs::remove_file(&target).await;
             warn!("ffmpeg post-processing timed out; keeping original audio");
         }
     }
@@ -213,13 +223,17 @@ fn mean_bps(samples: &VecDeque<(u64, u64)>) -> Option<f64> {
 /// FLAC-lossless sentinel — estimate those with a typical lossless rate
 /// instead of multiplying by zero.
 fn download_secs_for(duration_secs: u32, quality_kbps: u32, speed_bps: f64) -> f64 {
+    if !speed_bps.is_finite() || speed_bps <= 0.0 {
+        return 1.0;
+    }
     let kbps = if quality_kbps == 0 {
         1000
     } else {
         quality_kbps
     };
     let bytes = f64::from(duration_secs) * f64::from(kbps) * 125.0;
-    (bytes / speed_bps).max(1.0)
+    let secs = bytes / speed_bps;
+    if secs.is_finite() { secs.max(1.0) } else { 1.0 }
 }
 
 /// Same ETA formula as [`DownloadManager::estimate_download_secs`] but driven by
@@ -409,69 +423,122 @@ impl DownloadManager {
 
     /// Search for tracks. `preferred` is the user's `/settings` choice; it is
     /// honored when allowed by the operator's SEARCH_PROVIDERS allow-list,
-    /// otherwise the first allowed source (YouTube → SoundCloud → Deezer) is
-    /// used instead.
+    /// falling back automatically across remaining allowed providers when one
+    /// fails, times out, or returns nothing.
     pub async fn search(
         &self,
         query: &str,
         limit: usize,
         preferred: Provider,
     ) -> Result<Vec<SearchResult>, DownloadError> {
-        let preferred_source = [
-            preferred,
-            Provider::YouTube,
-            Provider::SoundCloud,
-            Provider::Deezer,
-        ]
-        .into_iter()
-        .find(|candidate| self.config.search_providers.contains(candidate));
-        if !self.config.search_providers.contains(&preferred)
-            && let Some(fallback) = preferred_source
-        {
-            warn!(%preferred, %fallback, "user's search source not allowed by SEARCH_PROVIDERS; falling back");
-        }
-        let Some(source) = preferred_source else {
-            warn!("no search source allowed by SEARCH_PROVIDERS");
-            return Ok(Vec::new());
-        };
         let normalized = query.trim().to_lowercase();
         if normalized.is_empty() {
             return Ok(Vec::new());
         }
-        // The limit is part of the key: page turning re-asks with a bigger
-        // limit and must not get the shorter first page back.
-        let cache_key = format!("{}:{limit}:{normalized}", source.as_str());
-        if let Some(cached) = self.search_cache.get(&cache_key).await {
-            return Ok(cached);
+        let mut sources: Vec<Provider> = Vec::new();
+        for candidate in [
+            preferred,
+            Provider::YouTube,
+            Provider::SoundCloud,
+            Provider::Deezer,
+        ] {
+            if self.config.search_providers.contains(&candidate) && !sources.contains(&candidate) {
+                sources.push(candidate);
+            }
         }
-        // L2: Postgres-backed search cache survives restarts (10 min TTL).
-        // The limit rides in the DB key's query slot.
-        if let Ok(Some(payload)) = self
-            .db
-            .get_search_cache(source.as_str(), &format!("{limit}:{normalized}"))
-            .await
-            && let Ok(parsed) = serde_json::from_str::<Vec<SearchResult>>(&payload)
-        {
-            self.search_cache.insert(cache_key, parsed.clone()).await;
-            return Ok(parsed);
+        for candidate in &self.config.search_providers {
+            if !sources.contains(candidate) {
+                sources.push(*candidate);
+            }
         }
-        let results = match source {
-            Provider::SoundCloud => self.ytdlp.search_soundcloud(query, limit).await?,
-            Provider::Deezer => self.external.deezer_search(query, limit).await?,
-            _ => self.ytdlp.search(query, limit).await?,
-        };
-        self.search_cache.insert(cache_key, results.clone()).await;
-        if let Ok(payload) = serde_json::to_string(&results) {
-            let db = self.db.clone();
-            let provider = source.as_str().to_owned();
-            let query_key = format!("{limit}:{normalized}");
-            tokio::spawn(async move {
-                let _ = db
-                    .put_search_cache(&provider, &query_key, &payload, Duration::from_secs(600))
-                    .await;
-            });
+        if sources.is_empty() {
+            warn!("no search source allowed by SEARCH_PROVIDERS");
+            return Ok(Vec::new());
         }
-        Ok(results)
+        if !self.config.search_providers.contains(&preferred) {
+            warn!(%preferred, fallback = %sources[0], "user's search source not allowed by SEARCH_PROVIDERS; falling back");
+        }
+
+        let per_provider_timeout = self.config.metadata_timeout.min(Duration::from_secs(20));
+        let mut last_error: Option<DownloadError> = None;
+        let mut saw_empty = false;
+
+        for source in sources {
+            // The limit is part of the key: page turning re-asks with a bigger
+            // limit and must not get the shorter first page back.
+            let cache_key = format!("{}:{limit}:{normalized}", source.as_str());
+            if let Some(cached) = self.search_cache.get(&cache_key).await
+                && !cached.is_empty()
+            {
+                return Ok(cached);
+            }
+            // L2: Postgres-backed search cache survives restarts (10 min TTL).
+            // The limit rides in the DB key's query slot.
+            if let Ok(Some(payload)) = self
+                .db
+                .get_search_cache(source.as_str(), &format!("{limit}:{normalized}"))
+                .await
+                && let Ok(parsed) = serde_json::from_str::<Vec<SearchResult>>(&payload)
+                && !parsed.is_empty()
+            {
+                self.search_cache.insert(cache_key, parsed.clone()).await;
+                return Ok(parsed);
+            }
+
+            let attempt = tokio::time::timeout(per_provider_timeout, async {
+                match source {
+                    Provider::SoundCloud => self.ytdlp.search_soundcloud(query, limit).await,
+                    Provider::Deezer => self.external.deezer_search(query, limit).await,
+                    _ => self.ytdlp.search(query, limit).await,
+                }
+            })
+            .await;
+
+            match attempt {
+                Ok(Ok(results)) if !results.is_empty() => {
+                    self.search_cache.insert(cache_key, results.clone()).await;
+                    if let Ok(payload) = serde_json::to_string(&results) {
+                        let db = self.db.clone();
+                        let provider = source.as_str().to_owned();
+                        let query_key = format!("{limit}:{normalized}");
+                        tokio::spawn(async move {
+                            let _ = db
+                                .put_search_cache(
+                                    &provider,
+                                    &query_key,
+                                    &payload,
+                                    Duration::from_secs(600),
+                                )
+                                .await;
+                        });
+                    }
+                    return Ok(results);
+                }
+                Ok(Ok(_empty)) => {
+                    debug!(%source, "search returned no results; trying next provider");
+                    saw_empty = true;
+                }
+                Ok(Err(error)) => {
+                    warn!(%source, %error, "search provider failed; trying next provider");
+                    last_error = Some(error);
+                }
+                Err(_) => {
+                    warn!(%source, "search provider timed out; trying next provider");
+                    last_error = Some(DownloadError::SourceUnavailable(format!(
+                        "{} search timed out",
+                        source.display_name()
+                    )));
+                }
+            }
+        }
+
+        if saw_empty {
+            Ok(Vec::new())
+        } else {
+            Err(last_error.unwrap_or_else(|| {
+                DownloadError::SourceUnavailable("all search providers failed".to_owned())
+            }))
+        }
     }
 
     /// Public playlist search for `/playlist <name>` (Deezer, no token).
@@ -531,7 +598,9 @@ impl DownloadManager {
             return Err(error);
         }
         out.truncate(limit);
-        self.album_search_cache.insert(cache_key, out.clone()).await;
+        if !out.is_empty() {
+            self.album_search_cache.insert(cache_key, out.clone()).await;
+        }
         Ok(out)
     }
 
@@ -682,7 +751,7 @@ impl DownloadManager {
     /// cached sends never reach here and are not throttled by it.
     pub async fn prepare(
         &self,
-        request: TrackRequest,
+        mut request: TrackRequest,
         quality: u32,
         user_id: i64,
         hq_cover: bool,
@@ -692,101 +761,130 @@ impl DownloadManager {
         }
 
         let cache_key = (request.key.clone(), quality, hq_cover);
-        let (sender, receiver, queued) = {
-            let mut inflight = self
-                .inflight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (sender, receiver) = if let Some(existing) = inflight.get(&cache_key) {
-                (None, Some(existing.subscribe()))
-            } else {
-                let (tx, _rx) = watch::channel(None);
-                inflight.insert(cache_key.clone(), tx.clone());
-                (Some(tx), None)
+        let wait_timeout = self
+            .config
+            .download_timeout
+            .saturating_mul(3)
+            .saturating_add(Duration::from_secs(30));
+
+        for _attempt in 0..3 {
+            let existing_rx = {
+                let inflight = self
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                inflight.get(&cache_key).map(watch::Sender::subscribe)
             };
-            (sender, receiver, inflight.len())
-        };
-        metrics::gauge!("music_bot_downloads_queued").set(queued as f64);
 
-        if let Some(mut rx) = receiver {
-            // A leader that hangs (or whose process dies mid-download) must not
-            // block its waiters forever. Bound the wait by the same timeout the
-            // download itself has, plus a small grace margin.
-            let wait_timeout = self.config.download_timeout + Duration::from_secs(10);
-            let outcome = tokio::time::timeout(wait_timeout, async {
-                rx.wait_for(Option::is_some)
-                    .await
-                    .map(|guard| guard.clone())
-            })
-            .await;
-            match outcome {
-                Ok(Ok(Some(Ok(prepared)))) => return Ok(prepared),
-                Ok(Ok(Some(Err(error)))) => return Err((*error).clone()),
-                Ok(Ok(None)) => unreachable!("wait_for checked is_some"),
-                Ok(Err(_)) => {
-                    // Leader dropped before publishing (cancelled/panicked):
-                    // check cache before retrying.
-                    let mut retry = request;
-                    if let Ok(Some(cached)) = self.get_cached(&retry.key, quality).await
-                        && let Some(url) = cached.source_url
-                    {
-                        retry.provider = cached.provider;
-                        retry.target = DownloadTarget::Url(url);
-                        retry.meta = Some(cached.meta);
+            let receiver = if let Some(rx) = existing_rx {
+                Some(rx)
+            } else {
+                // Acquire the user download slot BEFORE registering as leader in
+                // `inflight`, so a queued user does not stall followers as leader.
+                let user_sem = self
+                    .user_semaphores
+                    .get_with(user_id, async {
+                        Arc::new(Semaphore::new(self.config.max_active_downloads_per_user))
+                    })
+                    .await;
+                let user_permit =
+                    tokio::time::timeout(self.config.download_timeout, user_sem.acquire_owned())
+                        .await
+                        .map_err(|_| {
+                            DownloadError::SourceUnavailable(
+                                "timed out waiting for a user download slot".to_owned(),
+                            )
+                        })?
+                        .map_err(|_| {
+                            DownloadError::Internal("user download semaphore closed".to_owned())
+                        })?;
+
+                let (sender, receiver, queued) = {
+                    let mut inflight = self
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let (sender, receiver) = if let Some(existing) = inflight.get(&cache_key) {
+                        (None, Some(existing.subscribe()))
+                    } else {
+                        let (tx, _rx) = watch::channel(None);
+                        inflight.insert(cache_key.clone(), tx.clone());
+                        (Some(tx), None)
+                    };
+                    (sender, receiver, inflight.len())
+                };
+                metrics::gauge!("music_bot_downloads_queued").set(queued as f64);
+
+                if let Some(sender) = sender {
+                    let _user_permit = user_permit;
+                    let mut guard = InflightGuard {
+                        inflight: Arc::clone(&self.inflight),
+                        key: cache_key.clone(),
+                        armed: true,
+                    };
+                    return match self.prepare_leader(request, quality, hq_cover).await {
+                        Ok(mut prepared) => {
+                            guard.armed = false;
+                            // Follower copy intentionally has `_inflight_guard: None` to
+                            // avoid an Arc reference cycle through the watch channel.
+                            let follower_audio = prepared.clone();
+                            prepared._inflight_guard = Some(Arc::new(InflightGuard {
+                                inflight: Arc::clone(&self.inflight),
+                                key: cache_key,
+                                armed: true,
+                            }));
+                            let _ = sender.send(Some(Ok(follower_audio)));
+                            Ok(prepared)
+                        }
+                        Err(error) => {
+                            let _ = sender.send(Some(Err(Arc::new(error.clone()))));
+                            Err(error)
+                        }
+                    };
+                }
+                drop(user_permit);
+                receiver
+            };
+
+            if let Some(mut rx) = receiver {
+                let outcome = tokio::time::timeout(wait_timeout, async {
+                    rx.wait_for(Option::is_some)
+                        .await
+                        .map(|guard| guard.clone())
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(Some(Ok(prepared)))) => return Ok(prepared),
+                    Ok(Ok(Some(Err(error)))) => return Err((*error).clone()),
+                    Ok(Ok(None)) => unreachable!("wait_for checked is_some"),
+                    Ok(Err(_)) => {
+                        // Leader dropped before publishing (cancelled/panicked):
+                        // refresh from cache before retrying.
+                        if let Ok(Some(cached)) = self.get_cached(&request.key, quality).await {
+                            request.provider = cached.provider;
+                            request.target = match &cached.source_url {
+                                Some(url) if !cached.provider.is_external() => {
+                                    DownloadTarget::Url(url.clone())
+                                }
+                                _ => DownloadTarget::Search(cached.meta.search_query()),
+                            };
+                            request.source_url = cached.source_url;
+                            request.meta = Some(cached.meta);
+                        }
+                        continue;
                     }
-                    return Box::pin(self.prepare(retry, quality, user_id, hq_cover)).await;
-                }
-                Err(_) => {
-                    return Err(DownloadError::SourceUnavailable(
-                        "timed out waiting for the running download".to_owned(),
-                    ));
+                    Err(_) => {
+                        return Err(DownloadError::SourceUnavailable(
+                            "timed out waiting for the running download".to_owned(),
+                        ));
+                    }
                 }
             }
         }
 
-        let sender = sender.expect("leader sender must exist");
-        let mut guard = InflightGuard {
-            inflight: Arc::clone(&self.inflight),
-            key: cache_key.clone(),
-            armed: true,
-        };
-        let user_sem = self
-            .user_semaphores
-            .get_with(user_id, async {
-                Arc::new(Semaphore::new(self.config.max_active_downloads_per_user))
-            })
-            .await;
-        let _user_permit =
-            tokio::time::timeout(self.config.download_timeout, user_sem.acquire_owned())
-                .await
-                .map_err(|_| {
-                    DownloadError::SourceUnavailable(
-                        "timed out waiting for a user download slot".to_owned(),
-                    )
-                })?
-                .map_err(|_| {
-                    DownloadError::Internal("user download semaphore closed".to_owned())
-                })?;
-
-        match self.prepare_leader(request, quality, hq_cover).await {
-            Ok(mut prepared) => {
-                guard.armed = false;
-                // Follower copy intentionally has `_inflight_guard: None` to
-                // avoid an Arc reference cycle through the watch channel.
-                let follower_audio = prepared.clone();
-                prepared._inflight_guard = Some(Arc::new(InflightGuard {
-                    inflight: Arc::clone(&self.inflight),
-                    key: cache_key,
-                    armed: true,
-                }));
-                let _ = sender.send(Some(Ok(follower_audio)));
-                Ok(prepared)
-            }
-            Err(error) => {
-                let _ = sender.send(Some(Err(Arc::new(error.clone()))));
-                Err(error)
-            }
-        }
+        Err(DownloadError::SourceUnavailable(
+            "download leader aborted repeatedly".to_owned(),
+        ))
     }
 
     async fn prepare_leader(
@@ -831,12 +929,16 @@ impl DownloadManager {
             })?
             .map_err(|_| DownloadError::Internal("download semaphore closed".to_owned()))?;
 
-        let dir = tempfile::Builder::new()
-            .prefix(&format!("track-{}", uuid::Uuid::new_v4()))
-            .tempdir_in(&self.config.tmp_dir)
+        let dir = Arc::new(
+            AsyncTempDir::create_in(
+                &format!("track-{}", uuid::Uuid::new_v4()),
+                &self.config.tmp_dir,
+            )
+            .await
             .map_err(|error| {
                 DownloadError::Internal(format!("cannot create temp directory: {error}"))
-            })?;
+            })?,
+        );
 
         // Overlap the cover download+resize with the audio download when the
         // thumbnail URL is already known (search picks always carry one).
@@ -847,9 +949,10 @@ impl DownloadManager {
             .map(|url| {
                 let client = self.cover_client.clone();
                 let ffmpeg = self.config.ffmpeg_path.clone();
-                let dir_path = dir.path().to_owned();
+                let dir_keep = Arc::clone(&dir);
                 AbortOnDrop(Some(tokio::spawn(async move {
-                    audio::prepare_cover(&client, &ffmpeg, Some(&url), &dir_path, hq_cover).await
+                    audio::prepare_cover(&client, &ffmpeg, Some(&url), dir_keep.path(), hq_cover)
+                        .await
                 })))
             });
 
@@ -915,10 +1018,11 @@ impl DownloadManager {
                 actual: u64::from(duration),
             });
         }
-        let covers = match cover_task.as_mut() {
+        let covers = match cover_task.take() {
             // HQ may fetch a second image URL and re-encode twice, so allow a
-            // little more time than the old single-thumbnail path did.
-            Some(guard) => tokio::time::timeout(Duration::from_secs(16), guard.wait())
+            // little more time than the old single-thumbnail path did. Taking
+            // ownership guarantees `AbortOnDrop` aborts immediately on timeout.
+            Some(mut guard) => tokio::time::timeout(Duration::from_secs(16), guard.wait())
                 .await
                 .ok()
                 .and_then(|join| join.ok())
@@ -949,7 +1053,7 @@ impl DownloadManager {
             audio_path,
             cover_path: covers.embedded,
             thumb_path: covers.thumbnail,
-            _dir: Arc::new(dir),
+            _dir: dir,
             _inflight_guard: None,
         })
     }
@@ -958,13 +1062,18 @@ impl DownloadManager {
     /// A dedicated semaphore allows only one archive build+upload at a time.
     /// Downloads run two at a time without pair-barrier stalls; each finished
     /// track is streamed into the ZIP and its temp dir dropped immediately.
-    pub async fn zip_album(
+    pub async fn zip_album<F, Fut>(
         self: &Arc<Self>,
         keys: &[TrackKey],
-        mut cached: HashMap<TrackKey, CachedTrack>,
+        cached: HashMap<TrackKey, CachedTrack>,
         quality: u32,
         hq_cover: bool,
-    ) -> AppResult<ZipOutcome> {
+        mut is_cancelled: F,
+    ) -> AppResult<ZipOutcome>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
         if exceeds_track_cap(keys.len()) {
             return Err(DownloadError::SourceUnavailable(format!(
                 "too many tracks ({}) to ZIP; at most {} are allowed",
@@ -986,12 +1095,15 @@ impl DownloadManager {
         let mut pending: VecDeque<(usize, CachedTrack)> = keys
             .iter()
             .enumerate()
-            .filter_map(|(idx, key)| cached.remove(key).map(|track| (idx, track)))
+            .filter_map(|(idx, key)| cached.get(key).cloned().map(|track| (idx + 1, track)))
             .collect();
         let mut tasks: JoinSet<(usize, Result<PreparedAudio, DownloadError>)> = JoinSet::new();
         while tasks.len() < 2
             && let Some((idx, track)) = pending.pop_front()
         {
+            if is_cancelled().await {
+                return Err(DownloadError::SourceUnavailable("cancelled".to_owned()).into());
+            }
             let manager = Arc::clone(self);
             tasks.spawn(async move {
                 let res = manager.prepare_zip_entry(track, quality, hq_cover).await;
@@ -1001,6 +1113,9 @@ impl DownloadManager {
 
         let mut tracks = 0usize;
         while let Some(joined) = tasks.join_next().await {
+            if is_cancelled().await {
+                return Err(DownloadError::SourceUnavailable("cancelled".to_owned()).into());
+            }
             if let Some((idx, track)) = pending.pop_front() {
                 let manager = Arc::clone(self);
                 tasks.spawn(async move {
@@ -1058,9 +1173,11 @@ impl DownloadManager {
     ) -> Result<PreparedAudio, DownloadError> {
         // A cached track knows its real source (SoundCloud/Deezer keys are not
         // on YouTube): go straight to it instead of paying a failing search.
+        // External providers (Spotify/AppleMusic/Deezer) only carry metadata;
+        // download by search query instead of their web URL.
         let target = match &cached.source_url {
-            Some(url) => DownloadTarget::Url(url.clone()),
-            None => DownloadTarget::Search(cached.meta.search_query()),
+            Some(url) if !cached.provider.is_external() => DownloadTarget::Url(url.clone()),
+            _ => DownloadTarget::Search(cached.meta.search_query()),
         };
         let request = TrackRequest {
             key: cached.key,

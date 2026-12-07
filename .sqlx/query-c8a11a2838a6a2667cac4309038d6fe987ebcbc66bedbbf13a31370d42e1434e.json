@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE digest_schedule SET next_send_at = $3, updated_at = $4\n             WHERE user_id = $1 AND enabled = true AND next_send_at = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c8a11a2838a6a2667cac4309038d6fe987ebcbc66bedbbf13a31370d42e1434e"
+}

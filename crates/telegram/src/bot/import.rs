@@ -235,7 +235,7 @@ fn from_lines(input: &str) -> Vec<Entry> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .take(MAX_TRACKS + 1)
         .map(|line| {
-            for separator in [" – ", " — ", " - ", " –", " — "] {
+            for separator in [" – ", " — ", " - ", " –", " —"] {
                 if let Some((artist, title)) = line.split_once(separator) {
                     let artist = artist.trim();
                     let title = title.trim();
@@ -271,18 +271,32 @@ fn parse_entries(content: &str) -> Vec<Entry> {
             return entries;
         }
     }
-    if trimmed.contains(',')
-        && trimmed
-            .lines()
-            .next()
-            .is_some_and(|line| line.contains(','))
-    {
+    if looks_like_csv(trimmed) {
         let entries = from_csv(trimmed);
         if !entries.is_empty() {
             return entries;
         }
     }
     from_lines(trimmed)
+}
+
+fn looks_like_csv(trimmed: &str) -> bool {
+    let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if !first.contains(',') {
+        return false;
+    }
+    let first_commas = first.matches(',').count();
+    let has_header = first
+        .split(',')
+        .any(|cell| title_key(cell) || artist_key(cell));
+    if has_header {
+        return true;
+    }
+    let second = lines.next();
+    second.is_some_and(|line| line.matches(',').count() == first_commas)
 }
 
 /// `/import` with no arguments: wait for the next message from this user.
@@ -346,13 +360,33 @@ pub async fn handle_document(
     msg: Message,
     document: &Document,
 ) -> HandlerResult {
-    let lang = common::domain::Lang::from_telegram_hint(
-        msg.from
-            .as_ref()
-            .and_then(|user| user.language_code.as_deref()),
+    let Some(from) = msg.from.as_ref() else {
+        return Ok(());
+    };
+    if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
+        return Ok(());
+    }
+    let user_id = from.id.0 as i64;
+    let hint_lang = common::domain::Lang::from_telegram_hint(
+        from.language_code.as_deref(),
         state.config.default_lang,
     );
-    if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
+    let (user_res, allowed_res) = tokio::join!(
+        state.db.ensure_user(user_id, hint_lang),
+        state.limiter.allow(user_id),
+    );
+    let user = user_res?;
+    let lang = user.lang;
+    if user.banned && !state.config.is_admin(user_id) {
+        return Ok(());
+    }
+    if !allowed_res? {
+        crate::bot::send::send_html(
+            &bot,
+            msg.chat.id,
+            i18n::rate_limited(lang, state.config.rate_limit_per_min),
+        )
+        .await?;
         return Ok(());
     }
     let name = document
@@ -412,7 +446,7 @@ pub async fn handle_document(
         writer.buf
     };
     let content = String::from_utf8_lossy(&bytes);
-    process(&state, &bot, &msg, lang, None, &content).await
+    process(&state, &bot, &msg, lang, Some(&user), &content).await
 }
 
 async fn process(

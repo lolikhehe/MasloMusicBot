@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::Db;
@@ -35,7 +36,10 @@ impl Inflight {
         // unbounded one-mutex-per-track leak; a rare clear just lets two
         // simultaneous taps race once more.
         if map.len() >= 4096 {
-            map.clear();
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+            if map.len() >= 4096 {
+                map.clear();
+            }
         }
         map.entry((user_id, key.to_owned()))
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -135,6 +139,10 @@ pub struct AppStateInner {
     pub collage_sem: Arc<Semaphore>,
     /// Process-local dedup/serialization guards for ZIP packing and favorites.
     pub(crate) inflight: Arc<Inflight>,
+    /// Short-lived per-replica cache of group opt-in checks.
+    pub chat_allowed_cache: Cache<i64, bool>,
+    /// Guards against concurrent admin `/broadcast` runs on one replica.
+    pub broadcast_active: Arc<AtomicBool>,
 }
 
 /// Selection kinds stored in the `selections` table.
@@ -206,6 +214,10 @@ impl AppState {
             .max_capacity(if low_mem { 1_500 } else { 10_000 })
             .time_to_idle(Duration::from_secs(600))
             .build();
+        let chat_allowed_cache = Cache::builder()
+            .max_capacity(if low_mem { 1_000 } else { 5_000 })
+            .time_to_live(Duration::from_secs(30))
+            .build();
         let collage_concurrency = config.collage_concurrency;
         Self(Arc::new(AppStateInner {
             config,
@@ -231,6 +243,8 @@ impl AppState {
             recognize_sem: Arc::new(Semaphore::new(3)),
             collage_sem: Arc::new(Semaphore::new(collage_concurrency)),
             inflight: Arc::new(Inflight::default()),
+            chat_allowed_cache,
+            broadcast_active: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -277,12 +291,39 @@ impl AppState {
         self.db.get_selection(id, kind).await
     }
 
+    pub async fn get_selection_for_user<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        kind: &str,
+        user_id: i64,
+    ) -> AppResult<Option<T>> {
+        self.db.get_selection_for_user(id, kind, user_id).await
+    }
+
     pub async fn consume_selection<T: DeserializeOwned>(
         &self,
         id: &str,
         kind: &str,
     ) -> AppResult<Option<T>> {
         let Some(raw) = self.db.consume_selection(id, kind).await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|error| common::error::AppError::Other(error.into()))
+    }
+
+    pub async fn consume_selection_for_user<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        kind: &str,
+        user_id: i64,
+    ) -> AppResult<Option<T>> {
+        let Some(raw) = self
+            .db
+            .consume_selection_for_user(id, kind, user_id)
+            .await?
+        else {
             return Ok(None);
         };
         serde_json::from_str(&raw)
@@ -345,7 +386,19 @@ impl AppState {
 
     /// Private chats are always allowed; groups need an admin's opt-in.
     pub async fn chat_allowed(&self, chat_id: i64) -> AppResult<bool> {
-        self.db.chat_enabled(chat_id).await
+        if chat_id > 0 {
+            return Ok(true);
+        }
+        if let Some(allowed) = self.chat_allowed_cache.get(&chat_id).await {
+            return Ok(allowed);
+        }
+        let allowed = self.db.chat_enabled(chat_id).await?;
+        self.chat_allowed_cache.insert(chat_id, allowed).await;
+        Ok(allowed)
+    }
+
+    pub async fn set_chat_allowed_cache(&self, chat_id: i64, allowed: bool) {
+        self.chat_allowed_cache.insert(chat_id, allowed).await;
     }
 
     pub fn new_selection_id(&self) -> String {

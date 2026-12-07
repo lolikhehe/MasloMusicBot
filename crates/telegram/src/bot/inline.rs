@@ -65,7 +65,7 @@ pub async fn handle_inline(state: AppState, bot: Bot, query: InlineQuery) -> Han
     let short = text.chars().count() < 2;
     // Telegram's native inline pagination: the panel shows a "next" arrow
     // and re-asks the same query with an incremented offset.
-    let offset: usize = query.offset.trim().parse().unwrap_or(0);
+    let offset: usize = query.offset.trim().parse::<usize>().unwrap_or(0).min(40);
 
     let (generation, mut generation_rx) = state.bump_inline_generation(user_id).await;
     if *generation_rx.borrow() != generation {
@@ -335,7 +335,6 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
         metrics::counter!("music_bot_cache_hits_total").increment(1);
         let enrich = user.tags_enabled || user.genre_analysis;
         let Some(inline_message_id) = result.inline_message_id.clone() else {
-            let _ = cached_inline_caption(&state, &cached, enrich).await;
             return Ok(());
         };
         let key_str = request.key.as_str();
@@ -532,10 +531,11 @@ pub async fn handle_chosen(state: AppState, bot: Bot, result: ChosenInlineResult
         }
     }
     // The inline message could not carry the audio for this particular result:
-    // deliver it to the user's private chat. The file_id was just recorded
-    // above, so the delivery is an instant cache hit.
-    let chat = ChatId(user_id);
-    let _ = deliver_track(&state, &bot, chat, request, user_id, &user).await;
+    // if we minted into storage_chat_id (not the user's PM), deliver to PM.
+    if chat_id != user_id {
+        let chat = ChatId(user_id);
+        let _ = deliver_track(&state, &bot, chat, request, user_id, &user).await;
+    }
     Ok(())
 }
 
@@ -677,7 +677,9 @@ fn slugify(artist: &str, title: &str) -> String {
     let mut last_dash = true; // no leading dash
     for c in format!("{artist} {title}").chars() {
         if c.is_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
+            for lower in c.to_lowercase() {
+                out.push(lower);
+            }
             last_dash = false;
         } else if !last_dash {
             out.push('-');

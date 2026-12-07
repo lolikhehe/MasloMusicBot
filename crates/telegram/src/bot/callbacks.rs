@@ -18,7 +18,48 @@ use teloxide::types::{
 };
 use tracing::{info, warn};
 
+pub(crate) fn main_settings_view(
+    state: &AppState,
+    user: &UserRecord,
+) -> (String, InlineKeyboardMarkup) {
+    let mut body = i18n::settings_title(
+        user.lang,
+        user.quality,
+        user.lang,
+        user.search_source,
+        user.tags_enabled,
+        user.lastfm_user.as_deref(),
+        user.hq_cover,
+        user.lastfm_stats,
+        user.genre_analysis,
+    );
+    if !state.config.search_providers.contains(&user.search_source) {
+        body.push_str("\n\n");
+        body.push_str(i18n::search_source_blocked(user.lang));
+    }
+    (
+        body,
+        settings_keyboard(user.lang, user.quality, user.search_source),
+    )
+}
+
+fn is_not_modified(error: &teloxide::RequestError) -> bool {
+    error
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("message is not modified")
+}
+
 pub async fn handle_callback(state: AppState, bot: Bot, query: CallbackQuery) -> HandlerResult {
+    let query_id = query.id.clone();
+    let result = handle_callback_inner(state, bot.clone(), query).await;
+    if result.is_err() {
+        let _ = bot.answer_callback_query(query_id).await;
+    }
+    result
+}
+
+async fn handle_callback_inner(state: AppState, bot: Bot, query: CallbackQuery) -> HandlerResult {
     let user_id = query.from.id.0 as i64;
     let preferred = common::domain::Lang::from_telegram_hint(
         query.from.language_code.as_deref(),
@@ -30,6 +71,17 @@ pub async fn handle_callback(state: AppState, bot: Bot, query: CallbackQuery) ->
         let _ = bot
             .answer_callback_query(query.id.clone())
             .text(i18n::banned(user.lang))
+            .await;
+        return Ok(());
+    }
+
+    if let Some(message) = query.regular_message()
+        && !message.chat.is_private()
+        && !state.chat_allowed(message.chat.id.0).await?
+    {
+        let _ = bot
+            .answer_callback_query(query.id.clone())
+            .text(i18n::private_only(user.lang))
             .await;
         return Ok(());
     }
@@ -124,7 +176,11 @@ pub async fn handle_callback(state: AppState, bot: Bot, query: CallbackQuery) ->
                     .parse_mode(ParseMode::Html)
                     .reply_markup(markup),
             );
-            edit_res?;
+            if let Err(error) = edit_res
+                && !is_not_modified(&error)
+            {
+                return Err(error.into());
+            }
             return Ok(());
         }
         if let Some(value) = payload.strip_prefix("ad:") {
@@ -149,7 +205,11 @@ pub async fn handle_callback(state: AppState, bot: Bot, query: CallbackQuery) ->
                         .parse_mode(ParseMode::Html)
                         .reply_markup(markup),
                 );
-                edit_res?;
+                if let Err(error) = edit_res
+                    && !is_not_modified(&error)
+                {
+                    return Err(error.into());
+                }
             } else {
                 let _ = bot.answer_callback_query(query.id.clone()).await;
             }
@@ -179,20 +239,7 @@ pub async fn handle_callback(state: AppState, bot: Bot, query: CallbackQuery) ->
                 )
             } else {
                 // Both "langback" and "advback" return to the main view.
-                (
-                    i18n::settings_title(
-                        user.lang,
-                        user.quality,
-                        user.lang,
-                        user.search_source,
-                        user.tags_enabled,
-                        user.lastfm_user.as_deref(),
-                        user.hq_cover,
-                        user.lastfm_stats,
-                        user.genre_analysis,
-                    ),
-                    settings_keyboard(user.lang, user.quality, user.search_source),
-                )
+                main_settings_view(&state, &user)
             };
             let (_, edit_res) = tokio::join!(
                 bot.answer_callback_query(query.id.clone()),
@@ -200,7 +247,11 @@ pub async fn handle_callback(state: AppState, bot: Bot, query: CallbackQuery) ->
                     .parse_mode(ParseMode::Html)
                     .reply_markup(markup),
             );
-            edit_res?;
+            if let Err(error) = edit_res
+                && !is_not_modified(&error)
+            {
+                return Err(error.into());
+            }
             return Ok(());
         }
         match payload.split_once(':') {
@@ -390,20 +441,30 @@ async fn handle_selection(
         )
         .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            let _ = bot
+                .answer_callback_query(query.id.clone())
+                .text(i18n::downloading(lang))
+                .await;
+        }
         Ok(false) => {
             let _ = bot
                 .answer_callback_query(query.id.clone())
                 .text(i18n::job_already_running(lang))
                 .await;
-            return Ok(());
         }
-        Err(error) => warn!(%error, selection_id, "could not enqueue track job"),
+        Err(error) => {
+            warn!(%error, selection_id, "could not enqueue track job");
+            let _ = bot
+                .answer_callback_query(query.id.clone())
+                .text(i18n::error(
+                    lang,
+                    &common::error::DownloadError::Internal("could not queue download".to_owned()),
+                ))
+                .show_alert(true)
+                .await;
+        }
     }
-    let _ = bot
-        .answer_callback_query(query.id.clone())
-        .text(i18n::downloading(lang))
-        .await;
     Ok(())
 }
 
@@ -417,11 +478,21 @@ async fn handle_album_pick(
     selection_id: &str,
     lang: common::domain::Lang,
 ) -> HandlerResult {
+    let user_id = query.from.id.0 as i64;
+    if !state.limiter.allow(user_id).await? {
+        let _ = bot
+            .answer_callback_query(query.id.clone())
+            .text(i18n::rate_limited(lang, state.config.rate_limit_per_min))
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
     let (answer_res, sel_res) = tokio::join!(
         bot.answer_callback_query(query.id.clone()),
-        state.consume_selection::<common::domain::AlbumRef>(
+        state.consume_selection_for_user::<common::domain::AlbumRef>(
             selection_id,
             crate::state::selection::ALBUM_REF,
+            user_id,
         ),
     );
     let _ = answer_res;
@@ -441,16 +512,7 @@ async fn handle_album_pick(
         "album candidate picked; resolving"
     );
     let _ = edit_html(bot, chat, message_id, i18n::album_loading(lang)).await;
-    ask_album_confirmation(
-        state,
-        bot,
-        chat,
-        message_id,
-        lang,
-        &album_ref,
-        query.from.id.0 as i64,
-    )
-    .await
+    ask_album_confirmation(state, bot, chat, message_id, lang, &album_ref, user_id).await
 }
 
 /// User confirmed a collection: start downloading it with limited parallelism.
@@ -467,9 +529,21 @@ async fn handle_album_confirm(
     };
     let chat = message.chat.id;
     let user_id = query.from.id.0 as i64;
+    if !state.limiter.allow(user_id).await? {
+        let _ = bot
+            .answer_callback_query(query.id.clone())
+            .text(i18n::rate_limited(lang, state.config.rate_limit_per_min))
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
 
     let Some(album) = state
-        .consume_selection::<common::domain::Album>(selection_id, crate::state::selection::ALBUM)
+        .get_selection_for_user::<common::domain::Album>(
+            selection_id,
+            crate::state::selection::ALBUM,
+            user_id,
+        )
         .await?
     else {
         let (_, _) = tokio::join!(
@@ -500,20 +574,31 @@ async fn handle_album_confirm(
         )
         .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            let _ = state.delete_selection(selection_id).await;
+            let _ = bot
+                .answer_callback_query(query.id.clone())
+                .text(i18n::downloading(lang))
+                .await;
+        }
         Ok(false) => {
             let _ = bot
                 .answer_callback_query(query.id.clone())
                 .text(i18n::job_already_running(lang))
                 .await;
-            return Ok(());
         }
-        Err(error) => warn!(%error, selection_id, "could not enqueue album job"),
+        Err(error) => {
+            warn!(%error, selection_id, "could not enqueue album job");
+            let _ = bot
+                .answer_callback_query(query.id.clone())
+                .text(i18n::error(
+                    lang,
+                    &common::error::DownloadError::Internal("could not queue download".to_owned()),
+                ))
+                .show_alert(true)
+                .await;
+        }
     }
-    let _ = bot
-        .answer_callback_query(query.id.clone())
-        .text(i18n::downloading(lang))
-        .await;
     Ok(())
 }
 
@@ -525,23 +610,27 @@ async fn handle_album_cancel(
     selection_id: &str,
     lang: common::domain::Lang,
 ) -> HandlerResult {
-    let (_, _, del_res) = tokio::join!(
-        bot.answer_callback_query(query.id.clone()),
-        async {
-            if let Some(message) = query.regular_message() {
-                let _ = edit_html(
-                    bot,
-                    message.chat.id,
-                    message.id,
-                    i18n::album_cancelled(lang),
-                )
-                .await;
-            }
-        },
-        state.delete_selection(selection_id),
-    );
-    del_res?;
-    info!(selection_id, "album download cancelled");
+    let user_id = query.from.id.0 as i64;
+    let consumed = state
+        .consume_selection_for_user::<serde_json::Value>(
+            selection_id,
+            crate::state::selection::ALBUM,
+            user_id,
+        )
+        .await?;
+    let _ = bot.answer_callback_query(query.id.clone()).await;
+    if consumed.is_some() {
+        if let Some(message) = query.regular_message() {
+            let _ = edit_html(
+                bot,
+                message.chat.id,
+                message.id,
+                i18n::album_cancelled(lang),
+            )
+            .await;
+        }
+        info!(selection_id, "album download cancelled");
+    }
     Ok(())
 }
 
@@ -634,9 +723,10 @@ async fn handle_album_view(
 ) -> HandlerResult {
     let (answer_res, sel_res) = tokio::join!(
         bot.answer_callback_query(query.id.clone()),
-        state.get_selection::<AlbumPageSelection>(
+        state.get_selection_for_user::<AlbumPageSelection>(
             selection_id,
-            crate::state::selection::ALBUM_LIBRARY
+            crate::state::selection::ALBUM_LIBRARY,
+            user_id,
         ),
     );
     let _ = answer_res;
@@ -726,7 +816,7 @@ async fn handle_album_view(
 
     let cover_bytes = match prefetched_cover {
         Some(bytes) => Some(bytes),
-        None if item_cover.is_none() => {
+        None => {
             let fallback_url = resolved
                 .as_ref()
                 .and_then(|album| album.tracks.first())
@@ -734,13 +824,13 @@ async fn handle_album_view(
                 .and_then(|meta| meta.thumbnail_url.as_deref())
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
-                .map(hq_cover_url);
+                .map(hq_cover_url)
+                .filter(|url| item_cover.as_deref() != Some(url.as_str()));
             match fallback_url.as_deref() {
                 Some(url) => providers::http::fetch_bytes(&state.http, url, 8 * 1024 * 1024).await,
                 None => None,
             }
         }
-        None => None,
     };
     let edit_fut = bot
         .edit_message_text(chat, message_id, text)
@@ -772,7 +862,11 @@ async fn handle_album_remove(
         return Ok(());
     };
     let Some(page) = state
-        .get_selection::<AlbumPageSelection>(selection_id, crate::state::selection::ALBUM_LIBRARY)
+        .get_selection_for_user::<AlbumPageSelection>(
+            selection_id,
+            crate::state::selection::ALBUM_LIBRARY,
+            user_id,
+        )
         .await?
     else {
         return show_albums_page(state, bot, message.chat.id, message.id, lang, user_id, 0).await;
@@ -821,6 +915,14 @@ async fn handle_album_zip(
         return Ok(());
     };
     let lang = user.lang;
+    if !state.limiter.allow(user_id).await? {
+        let _ = bot
+            .answer_callback_query(query.id.clone())
+            .text(i18n::rate_limited(lang, state.config.rate_limit_per_min))
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
     let dedup_key = format!("zip:{source}:{id}");
     match state
         .db
@@ -838,20 +940,30 @@ async fn handle_album_zip(
         )
         .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            let _ = bot
+                .answer_callback_query(query.id.clone())
+                .text(i18n::downloading(lang))
+                .await;
+        }
         Ok(false) => {
             let _ = bot
                 .answer_callback_query(query.id.clone())
                 .text(i18n::album_packing(lang))
                 .await;
-            return Ok(());
         }
-        Err(error) => warn!(%error, source, id, "could not enqueue zip job"),
+        Err(error) => {
+            warn!(%error, source, id, "could not enqueue zip job");
+            let _ = bot
+                .answer_callback_query(query.id.clone())
+                .text(i18n::error(
+                    lang,
+                    &common::error::DownloadError::Internal("could not queue download".to_owned()),
+                ))
+                .show_alert(true)
+                .await;
+        }
     }
-    let _ = bot
-        .answer_callback_query(query.id.clone())
-        .text(i18n::downloading(lang))
-        .await;
     Ok(())
 }
 
@@ -866,6 +978,14 @@ async fn handle_album_save(
     lang: common::domain::Lang,
     user_id: i64,
 ) -> HandlerResult {
+    if !state.limiter.allow(user_id).await? {
+        let _ = bot
+            .answer_callback_query(query.id.clone())
+            .text(i18n::rate_limited(lang, state.config.rate_limit_per_min))
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
     // Answer before the resolve/save IO below (no auto-answer on `?`).
     let _ = bot.answer_callback_query(query.id.clone()).await;
     let Some(message) = query.regular_message() else {
@@ -886,7 +1006,8 @@ async fn handle_album_save(
     {
         Ok(album) => album,
         Err(error) => {
-            let _ = edit_html(bot, message.chat.id, message.id, i18n::error(lang, &error)).await;
+            let _ =
+                crate::bot::send::send_html(bot, message.chat.id, i18n::error(lang, &error)).await;
             return Ok(());
         }
     };
@@ -1043,11 +1164,9 @@ async fn apply_setting(
             let Ok(quality) = value.parse::<u32>() else {
                 return Ok(None);
             };
-            let quality = if quality == 0 {
-                0
-            } else {
-                quality.clamp(64, 320)
-            };
+            if !matches!(quality, 0 | 128 | 192 | 256 | 320) {
+                return Ok(None);
+            }
             state.db.set_quality(user_id, quality).await?;
             updated.quality = quality;
         }
@@ -1093,30 +1212,17 @@ async fn refresh_settings(
             ),
         )
     } else {
-        let mut body = i18n::settings_title(
-            user.lang,
-            user.quality,
-            user.lang,
-            user.search_source,
-            user.tags_enabled,
-            user.lastfm_user.as_deref(),
-            user.hq_cover,
-            user.lastfm_stats,
-            user.genre_analysis,
-        );
-        if !state.config.search_providers.contains(&user.search_source) {
-            body.push_str("\n\n");
-            body.push_str(i18n::search_source_blocked(user.lang));
-        }
-        (
-            body,
-            settings_keyboard(user.lang, user.quality, user.search_source),
-        )
+        main_settings_view(state, user)
     };
-    bot.edit_message_text(message.chat.id, message.id, body)
+    if let Err(error) = bot
+        .edit_message_text(message.chat.id, message.id, body)
         .parse_mode(ParseMode::Html)
         .reply_markup(markup)
-        .await?;
+        .await
+        && !is_not_modified(&error)
+    {
+        return Err(error.into());
+    }
     Ok(())
 }
 

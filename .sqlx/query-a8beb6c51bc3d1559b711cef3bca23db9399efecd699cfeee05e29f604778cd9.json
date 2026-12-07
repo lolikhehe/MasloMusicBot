@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE feeds SET fail_count = 3, last_error = 'timeout' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a8beb6c51bc3d1559b711cef3bca23db9399efecd699cfeee05e29f604778cd9"
+}

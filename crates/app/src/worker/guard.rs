@@ -63,11 +63,16 @@ impl JobGuard {
         }
     }
 
-    /// Refresh the lease and move the row to a new phase (`uploading`), without
-    /// changing the eventual result.
-    pub async fn heartbeat(&self, status: &str) {
-        if let Err(error) = self.db.touch_job(&self.id, status, &self.worker_id).await {
-            tracing::warn!(%error, job_id = %self.id, "could not heartbeat job");
+    /// Refresh the lease and optionally move the row to a new phase
+    /// (`uploading`), without changing the eventual result. Returns `false`
+    /// when the job has been cancelled or lost ownership.
+    pub async fn heartbeat(&self, status: Option<&str>) -> bool {
+        match self.db.touch_job(&self.id, status, &self.worker_id).await {
+            Ok(alive) => alive,
+            Err(error) => {
+                tracing::warn!(%error, job_id = %self.id, "could not heartbeat job");
+                true
+            }
         }
     }
 }

@@ -5,23 +5,35 @@ use downloader::PreparedAudio;
 use std::future::IntoFuture;
 use teloxide::prelude::*;
 use teloxide::types::{FileId, InlineKeyboardMarkup, InputFile, Message, MessageId, ParseMode};
+use teloxide::{ApiError, RequestError};
 use tracing::debug;
 
-/// Retry a send once after Telegram's 429 `RetryAfter`; a second failure is
-/// returned to the caller. The closure rebuilds the request because awaiting
-/// consumes the teloxide request builder.
-pub(crate) async fn with_retry_after<T, F, Fut>(mut make: F) -> Result<T, teloxide::RequestError>
+/// Retry a send once after Telegram's 429 `RetryAfter` (capped at 60s); a
+/// second failure or a longer wait is returned to the caller.
+pub(crate) async fn with_retry_after<T, F, Fut>(mut make: F) -> Result<T, RequestError>
 where
     F: FnMut() -> Fut,
-    Fut: IntoFuture<Output = Result<T, teloxide::RequestError>>,
+    Fut: IntoFuture<Output = Result<T, RequestError>>,
 {
     match make().await {
-        Err(teloxide::RequestError::RetryAfter(seconds)) => {
+        Err(RequestError::RetryAfter(seconds))
+            if seconds.duration() <= std::time::Duration::from_secs(60) =>
+        {
             tokio::time::sleep(seconds.duration()).await;
             make().await
         }
         other => other,
     }
+}
+
+fn is_fatal_chat_error(error: &RequestError) -> bool {
+    matches!(
+        error,
+        RequestError::RetryAfter(_)
+            | RequestError::Api(
+                ApiError::BotBlocked | ApiError::UserDeactivated | ApiError::ChatNotFound
+            )
+    )
 }
 
 pub async fn send_html(
@@ -67,9 +79,10 @@ pub async fn send_cached(
         .await;
         match copied {
             Ok(id) => return Ok(id),
+            Err(error) if is_fatal_chat_error(&error) => return Err(error),
             Err(error) => {
-                // Any copy failure (stale source message, permissions, ...) is
-                // non-fatal: fall back to the ordinary file_id resend.
+                // Non-fatal copy failure (stale source message, permissions, ...)
+                // falls back to the ordinary file_id resend.
                 debug!(%error, "copy_message failed; falling back to file_id");
             }
         }

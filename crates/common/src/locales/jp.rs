@@ -212,9 +212,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "⏳ Too many requests. Limit: {per_minute} per minute." => {
             Some("⏳ リクエストが多すぎます。上限: 1分あたり {per_minute} 件。")
         }
-        "ℹ️ Send links and search queries in a private chat with me. Commands work here too." => {
+        "ℹ️ Bot is disabled in this group. An admin can enable it with /groupmode on, or message me in a private chat." => {
             Some(
-                "ℹ️ リンクや検索語は私とのプライベートチャットで送信してください。コマンドはここでも使えます。",
+                "ℹ️ このグループではボットが無効になっています。管理者が /groupmode on で有効にするか、プライベートチャットで話しかけてください。",
             )
         }
         "🔒 This track is private or requires signing in, so I cannot download it." => {
@@ -492,6 +492,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             Some(
                 "🛑 フィード <b>{title}</b> が応答しなくなったため無効化されました。/pod del で削除してください。",
             )
+        }
+        "👋 Hi! Bot is disabled by default in groups. An admin can enable it with:\n/groupmode on\n\nOnce enabled, commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) will work here." => {
+            Some(
+                "👋 こんにちは！グループではボットは既定で無効になっています。管理者は次のコマンドで有効にできます：\n/groupmode on\n\n有効にすると、コマンド（/trk、/alb など）と音楽リンクの自動検出（Spotify、YouTube、Deezer、SoundCloud、Apple Music、Bandcamp）がここで使えるようになります。",
+            )
+        }
+        "ℹ️ /groupmode only works in groups." => {
+            Some("ℹ️ /groupmode はグループでのみ使用できます。")
+        }
+        "\n/recs — personalized picks\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcast feeds in this chat" => {
+            Some(
+                "\n/recs — パーソナライズおすすめ\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — このチャットのポッドキャスト",
+            )
+        }
+        "\n/trk &lt;name or link&gt; — find and download a track (works in groups too)" => {
+            Some("\n/trk &lt;曲名またはリンク&gt; — 曲を検索・ダウンロード（グループでも利用可）")
+        }
+        "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => {
+            Some("使い方: /trk &lt;曲名またはリンク&gt;\n例: /trk Candlemass Solitude")
         }
         _ => None,
     }

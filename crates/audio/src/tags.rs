@@ -6,6 +6,7 @@ use lofty::config::WriteOptions;
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::tag::{Accessor, Tag, TagExt, TagType};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
 
@@ -60,13 +61,14 @@ pub async fn prepare_cover(
     let Some((bytes, source_side)) = best else {
         return CoverFiles::default();
     };
+    let bytes: Arc<[u8]> = Arc::from(bytes);
     debug!(source_side, high_quality, "cover source selected");
 
     // Default quality: one small file serves both purposes.
     if !high_quality {
         let output = dir.join("cover.jpg");
-        if is_jpeg(&bytes) && bytes.len() <= MAX_COVER_BYTES {
-            if tokio::fs::write(&output, &bytes).await.is_ok() {
+        if is_jpeg(&bytes) && (1..=320).contains(&source_side) && bytes.len() <= MAX_COVER_BYTES {
+            if tokio::fs::write(&output, &*bytes).await.is_ok() {
                 return CoverFiles {
                     embedded: Some(output.clone()),
                     thumbnail: Some(output),
@@ -75,7 +77,7 @@ pub async fn prepare_cover(
             return CoverFiles::default();
         }
         if let Some(encoded) =
-            resize_cover_in_rust(bytes.clone(), 320, 82, MAX_COVER_BYTES, 240, 72).await
+            resize_cover_in_rust(Arc::clone(&bytes), 320, 82, MAX_COVER_BYTES, 240, 72).await
         {
             if tokio::fs::write(&output, &encoded).await.is_ok() {
                 return CoverFiles {
@@ -86,7 +88,7 @@ pub async fn prepare_cover(
             return CoverFiles::default();
         }
         let source = dir.join("cover_source");
-        if let Err(error) = tokio::fs::write(&source, &bytes).await {
+        if let Err(error) = tokio::fs::write(&source, &*bytes).await {
             debug!(%error, "could not write cover source");
             return CoverFiles::default();
         }
@@ -115,7 +117,7 @@ pub async fn prepare_cover(
         && (1..=1000).contains(&source_side)
         && bytes.len() as u64 <= MAX_EMBEDDED_COVER_BYTES
     {
-        if let Err(error) = tokio::fs::write(&embedded, &bytes).await {
+        if let Err(error) = tokio::fs::write(&embedded, &*bytes).await {
             debug!(%error, "could not write embedded cover");
             return CoverFiles::default();
         }
@@ -132,7 +134,8 @@ pub async fn prepare_cover(
                 thumbnail: thumb,
             };
         }
-    } else if let Some((emb_bytes, thumb_bytes)) = resize_hq_pair_in_rust(bytes.clone()).await {
+    } else if let Some((emb_bytes, thumb_bytes)) = resize_hq_pair_in_rust(Arc::clone(&bytes)).await
+    {
         if let Err(error) = tokio::fs::write(&embedded, &emb_bytes).await {
             debug!(%error, "could not write embedded cover");
             return CoverFiles::default();
@@ -147,7 +150,7 @@ pub async fn prepare_cover(
         };
     } else {
         let source = dir.join("cover_source");
-        if let Err(error) = tokio::fs::write(&source, &bytes).await {
+        if let Err(error) = tokio::fs::write(&source, &*bytes).await {
             debug!(%error, "could not write cover source");
             return CoverFiles::default();
         }
@@ -205,8 +208,20 @@ pub async fn prepare_cover(
     }
 }
 
+fn decode_image_bounded(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 async fn resize_cover_in_rust(
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     max_side: u32,
     quality: u8,
     budget: usize,
@@ -214,7 +229,7 @@ async fn resize_cover_in_rust(
     fallback_quality: u8,
 ) -> Option<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
+        let img = decode_image_bounded(&bytes)?;
         let first = encode_scaled_jpeg(&img, max_side, quality)?;
         if first.len() <= budget {
             return Some(first);
@@ -227,9 +242,9 @@ async fn resize_cover_in_rust(
     .flatten()
 }
 
-async fn resize_hq_pair_in_rust(bytes: Vec<u8>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+async fn resize_hq_pair_in_rust(bytes: Arc<[u8]>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
+        let img = decode_image_bounded(&bytes)?;
         let mut embedded = encode_scaled_jpeg(&img, 1000, 92)?;
         if embedded.len() as u64 > MAX_EMBEDDED_COVER_BYTES {
             embedded = encode_scaled_jpeg(&img, 1000, 82)?;
@@ -338,49 +353,13 @@ fn cover_candidates(url: &str, high_quality: bool) -> Vec<String> {
     candidates
 }
 
-/// Long side of a JPEG, read straight from its SOF marker. Avoids shelling out
-/// to ffprobe and lets us reject YouTube's placeholder "maxres" images.
+/// Long side of an image, read from its header without decoding pixels.
 fn image_long_side(bytes: &[u8]) -> Option<usize> {
-    if !is_jpeg(bytes) {
-        return None;
-    }
-    let mut index = 2;
-    while index + 9 < bytes.len() {
-        if bytes[index] != 0xFF {
-            index += 1;
-            continue;
-        }
-        let marker = bytes[index + 1];
-        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            index += 2;
-            continue;
-        }
-        let length = u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]) as usize;
-        if length < 2 || index + 2 + length > bytes.len() {
-            break;
-        }
-        if matches!(
-            marker,
-            0xC0 | 0xC1
-                | 0xC2
-                | 0xC3
-                | 0xC5
-                | 0xC6
-                | 0xC7
-                | 0xC9
-                | 0xCA
-                | 0xCB
-                | 0xCD
-                | 0xCE
-                | 0xCF
-        ) {
-            let height = u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]) as usize;
-            let width = u16::from_be_bytes([bytes[index + 7], bytes[index + 8]]) as usize;
-            return Some(width.max(height));
-        }
-        index += 2 + length;
-    }
-    None
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    Some(width.max(height) as usize)
 }
 
 /// Run ffmpeg once for the cover. Returns Err(()) on any failure.
@@ -518,10 +497,21 @@ pub fn safe_filename(meta: &TrackMeta, extension: &str) -> String {
     name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     name = name.trim_matches(['.', ' ']).to_owned();
     name = truncate_chars(&name, 96);
+    name = name.trim_matches(['.', ' ']).to_owned();
     if name.is_empty() {
         name = "track".to_owned();
     }
-    format!("{name}.{extension}")
+    let ext: String = extension
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    let ext = if ext.is_empty() {
+        "audio"
+    } else {
+        ext.as_str()
+    };
+    format!("{name}.{ext}")
 }
 
 fn trim_tag(value: &str) -> String {
@@ -584,15 +574,14 @@ mod tests {
 
     #[test]
     fn reads_jpeg_dimensions_from_sof_marker() {
-        // Minimal JPEG header with a SOF0 marker declaring 1000x640.
-        let mut jpeg = vec![0xFF, 0xD8];
-        jpeg.extend_from_slice(&[
-            0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
-        ]);
-        jpeg.extend_from_slice(&[
-            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x80, 0x03, 0xE8, 0x03, 0x01, 0x22, 0x00, 0x02,
-            0x11, 0x01, 0x03, 0x11, 0x01,
-        ]);
+        let img = image::RgbImage::new(1000, 640);
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode jpeg");
         assert_eq!(image_long_side(&jpeg), Some(1000));
         assert_eq!(image_long_side(b"not a jpeg"), None);
     }
@@ -617,7 +606,9 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .expect("encode png");
 
-        let (embedded, thumb) = resize_hq_pair_in_rust(png).await.expect("hq pair");
+        let (embedded, thumb) = resize_hq_pair_in_rust(Arc::from(png))
+            .await
+            .expect("hq pair");
         assert!(is_jpeg(&embedded));
         assert!(embedded.len() as u64 <= MAX_EMBEDDED_COVER_BYTES);
         assert_eq!(image_long_side(&embedded), Some(1000));

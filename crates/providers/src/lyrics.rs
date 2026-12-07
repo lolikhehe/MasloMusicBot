@@ -96,16 +96,26 @@ impl LyricsClient {
 
     /// LRCLIB only — used by the "other source" button.
     pub async fn fetch_lrclib(&self, artist: Option<&str>, title: &str) -> Option<Lyrics> {
-        if artist.is_some_and(|a| !a.trim().is_empty())
-            && let Some(lyrics) = self.lrclib_get(artist, title).await
-        {
-            return Some(lyrics);
+        let title = title.trim();
+        if title.is_empty() {
+            return None;
+        }
+        if artist.is_some_and(|a| !a.trim().is_empty()) {
+            match self.lrclib_get(artist, title).await {
+                LrclibGetResult::Found(lyrics) => return Some(lyrics),
+                LrclibGetResult::Instrumental => return None,
+                LrclibGetResult::Miss => {}
+            }
         }
         self.lrclib_search(artist, title).await
     }
 
     /// lyrics.ovh only — used by the "other source" button.
     pub async fn fetch_ovh(&self, artist: Option<&str>, title: &str) -> Option<Lyrics> {
+        let title = title.trim();
+        if title.is_empty() {
+            return None;
+        }
         self.ovh(artist, title).await
     }
 
@@ -113,8 +123,10 @@ impl LyricsClient {
         reqwest::Url::parse(&format!("{}/{path}", self.lrclib_base)).ok()
     }
 
-    async fn lrclib_get(&self, artist: Option<&str>, title: &str) -> Option<Lyrics> {
-        let mut url = self.lrclib_url("api/get")?;
+    async fn lrclib_get(&self, artist: Option<&str>, title: &str) -> LrclibGetResult {
+        let Some(mut url) = self.lrclib_url("api/get") else {
+            return LrclibGetResult::Miss;
+        };
         {
             let mut query = url.query_pairs_mut();
             query.append_pair("track_name", title);
@@ -122,9 +134,19 @@ impl LyricsClient {
                 query.append_pair("artist_name", artist.trim());
             }
         }
-        let bytes = fetch_bytes(&self.http, url.as_str(), MAX_BODY_BYTES).await?;
-        let record: LrclibRecord = serde_json::from_slice(&bytes).ok()?;
-        lyrics_from_lrclib(record)
+        let Some(bytes) = fetch_bytes(&self.http, url.as_str(), MAX_BODY_BYTES).await else {
+            return LrclibGetResult::Miss;
+        };
+        let Ok(record) = serde_json::from_slice::<LrclibRecord>(&bytes) else {
+            return LrclibGetResult::Miss;
+        };
+        if record.instrumental {
+            return LrclibGetResult::Instrumental;
+        }
+        match lyrics_from_lrclib(record) {
+            Some(lyrics) => LrclibGetResult::Found(lyrics),
+            None => LrclibGetResult::Miss,
+        }
     }
 
     async fn lrclib_search(&self, artist: Option<&str>, title: &str) -> Option<Lyrics> {
@@ -161,6 +183,12 @@ impl LyricsClient {
     }
 }
 
+enum LrclibGetResult {
+    Found(Lyrics),
+    Instrumental,
+    Miss,
+}
+
 fn lyrics_from_lrclib(record: LrclibRecord) -> Option<Lyrics> {
     // Synced text is preferred: users can read it as plain text too after the
     // timestamps are stripped. An explicit "instrumental" flag with no text is
@@ -194,20 +222,38 @@ fn lyrics_from_lrclib(record: LrclibRecord) -> Option<Lyrics> {
 /// are NOT stripped here (unlike [`clean`], which prepares chat messages).
 pub fn lrc_from_raw(raw: &str) -> Option<String> {
     const MAX_LRC_CHARS: usize = 8_000;
-    let filtered: String = raw
-        .lines()
-        .map(|line| {
-            line.chars()
-                .filter(|ch| *ch == '\t' || !ch.is_control())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let filtered = filtered.trim();
-    if filtered.is_empty() {
+    let mut result = String::with_capacity(raw.len().min(MAX_LRC_CHARS + 1));
+    let mut count = 0usize;
+    let mut first_line = true;
+    for line in raw.lines() {
+        let trimmed = line.trim_end();
+        if first_line && trimmed.is_empty() {
+            continue;
+        }
+        if !first_line {
+            if count >= MAX_LRC_CHARS {
+                break;
+            }
+            result.push('\n');
+            count += 1;
+        }
+        first_line = false;
+        for ch in trimmed.chars() {
+            if count >= MAX_LRC_CHARS {
+                break;
+            }
+            if ch == '\t' || !ch.is_control() {
+                result.push(ch);
+                count += 1;
+            }
+        }
+    }
+    while result.ends_with([' ', '\t', '\n']) {
+        result.pop();
+    }
+    if result.trim().is_empty() {
         return None;
     }
-    let mut result: String = filtered.chars().take(MAX_LRC_CHARS).collect();
     result.push('\n');
     Some(result)
 }

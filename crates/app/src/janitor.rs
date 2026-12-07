@@ -17,9 +17,10 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Any download older than this is certainly not in progress.
 const MAX_AGE: Duration = Duration::from_secs(30 * 60);
 /// Finished jobs older than this are dropped from the ledger.
+#[allow(dead_code)]
 const JOB_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Owned by the download pipeline (or legacy PyInstaller temp dirs); a live download keeps its dir younger than MAX_AGE.
-const DIR_PREFIXES: &[&str] = &["track-", "_MEI", "recognize-"];
+const DIR_PREFIXES: &[&str] = &["track-", "zip-", "_MEI", "recognize-"];
 const FILE_PREFIXES: &[&str] = &["collage-", "genres-", "dynamics-"];
 
 /// True when a temp entry has a prefix owned by the download pipeline and may
@@ -37,6 +38,7 @@ fn is_orphan_file_prefix(name: &std::ffi::OsStr) -> bool {
 /// Spawn the janitor as a detached task; the process can stop at any time.
 /// Takes the app's own `Db` so no second `Db::connect` (and therefore no
 /// second `migrate()`) runs mid-boot.
+#[allow(dead_code)]
 pub fn spawn(db: Db, tmp_dir: PathBuf) {
     tokio::spawn(async move {
         let db = db;
@@ -48,6 +50,19 @@ pub fn spawn(db: Db, tmp_dir: PathBuf) {
     });
 }
 
+/// Spawn only the local temp-directory sweep (for worker replicas that should
+/// not duplicate the primary app's periodic DB pruning).
+#[allow(dead_code)]
+pub fn spawn_tmp_only(tmp_dir: PathBuf) {
+    tokio::spawn(async move {
+        loop {
+            sweep(&tmp_dir).await;
+            tokio::time::sleep(SWEEP_INTERVAL).await;
+        }
+    });
+}
+
+#[allow(dead_code)]
 async fn cleanup_db(db: &Db) {
     if let Err(error) = db.delete_expired_selections().await {
         tracing::warn!(%error, "janitor: failed to delete expired selections");
@@ -67,6 +82,9 @@ async fn cleanup_db(db: &Db) {
         .unwrap_or(0);
     if let Err(error) = db.finalize_cancelled_jobs(now).await {
         tracing::warn!(%error, "janitor: failed to finalize stale cancelled jobs");
+    }
+    if let Err(error) = db.requeue_stale_jobs().await {
+        tracing::warn!(%error, "janitor: failed to requeue stale jobs");
     }
     if let Err(error) = db.delete_stale_sent_messages(7 * 24 * 60 * 60).await {
         tracing::warn!(%error, "janitor: failed to delete stale sent messages");
@@ -121,6 +139,7 @@ mod tests {
     #[test]
     fn sweeps_download_and_yt_dlp_dirs() {
         assert!(is_orphan_prefix(OsStr::new("track-9f2c-4b1a")));
+        assert!(is_orphan_prefix(OsStr::new("zip-9f2c-4b1a")));
         assert!(is_orphan_prefix(OsStr::new("_MEIulfLjs")));
     }
 

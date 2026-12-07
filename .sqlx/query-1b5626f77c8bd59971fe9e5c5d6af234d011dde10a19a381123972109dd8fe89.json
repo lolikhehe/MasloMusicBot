@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE download_jobs\n             SET status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,\n                 cancel_requested = CASE WHEN status = 'queued' THEN false ELSE true END,\n                 updated_at = $2\n             WHERE user_id = $1\n               AND status IN ('queued', 'downloading', 'uploading')\n               AND NOT cancel_requested",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1b5626f77c8bd59971fe9e5c5d6af234d011dde10a19a381123972109dd8fe89"
+}

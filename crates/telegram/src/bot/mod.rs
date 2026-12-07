@@ -17,6 +17,8 @@ pub mod stats;
 use crate::state::AppState;
 use common::error::HandlerResult;
 use common::shutdown;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use teloxide::dispatching::Dispatcher;
 use teloxide::error_handlers::LoggingErrorHandler;
 use teloxide::prelude::*;
@@ -31,11 +33,14 @@ async fn handle_update(bot: Bot, update: Update, state: AppState) -> HandlerResu
         UpdateKind::CallbackQuery(query) => callbacks::handle_callback(state, bot, query).await,
         UpdateKind::InlineQuery(query) => inline::handle_inline(state, bot, query).await,
         UpdateKind::ChosenInlineResult(result) => inline::handle_chosen(state, bot, result).await,
+        UpdateKind::MyChatMember(member) => {
+            handlers::handle_my_chat_member(state, bot, member).await
+        }
         _ => Ok(()),
     }
 }
 
-pub async fn run(bot: Bot, state: AppState) -> anyhow::Result<()> {
+pub async fn run(bot: Bot, state: AppState, ready: Arc<AtomicBool>) -> anyhow::Result<()> {
     let handler = teloxide::dptree::entry().endpoint(handle_update);
     let dependencies = teloxide::dptree::deps![state.clone()];
 
@@ -48,15 +53,15 @@ pub async fn run(bot: Bot, state: AppState) -> anyhow::Result<()> {
         }
         let address = state.config.webhook_addr;
         let path = options.path.clone();
+        // Bind before calling set_webhook inside axum_to_router so a port
+        // conflict fails fast without leaving a live webhook pointing here.
+        let tcp = tokio::net::TcpListener::bind(address).await?;
         let (mut listener, stop_future, router) = axum_to_router(bot.clone(), options).await?;
         let stop_token = listener.stop_token();
         let server = tokio::spawn(async move {
-            let tcp = tokio::net::TcpListener::bind(address)
-                .await
-                .expect("webhook bind failed");
-            axum::serve(tcp, router)
-                .await
-                .expect("webhook server failed");
+            if let Err(error) = axum::serve(tcp, router).await {
+                error!(%error, "webhook server failed");
+            }
         });
         info!(%address, %path, "webhook HTTP server listening");
 
@@ -76,7 +81,7 @@ pub async fn run(bot: Bot, state: AppState) -> anyhow::Result<()> {
                 )
                 .await;
         });
-        await_shutdown(shutdown_token, &mut dispatcher_task).await;
+        await_shutdown(shutdown_token, &mut dispatcher_task, &ready).await;
         // The stop future deletes the webhook from Telegram; without awaiting
         // it a restarted replica would leave a stale webhook registered.
         stop_token.stop();
@@ -100,7 +105,7 @@ pub async fn run(bot: Bot, state: AppState) -> anyhow::Result<()> {
         let mut dispatcher_task = tokio::spawn(async move {
             dispatcher.dispatch().await;
         });
-        await_shutdown(shutdown_token, &mut dispatcher_task).await;
+        await_shutdown(shutdown_token, &mut dispatcher_task, &ready).await;
     }
     Ok(())
 }
@@ -108,8 +113,10 @@ pub async fn run(bot: Bot, state: AppState) -> anyhow::Result<()> {
 async fn await_shutdown(
     shutdown_token: teloxide::dispatching::ShutdownToken,
     dispatcher_task: &mut tokio::task::JoinHandle<()>,
+    ready: &AtomicBool,
 ) {
     shutdown::wait_for_shutdown().await;
+    ready.store(false, Ordering::Relaxed);
     info!("shutdown requested");
     match shutdown_token.shutdown() {
         Ok(future) => {

@@ -84,7 +84,7 @@ async fn async_main() -> anyhow::Result<()> {
     }
 
     ready.store(true, Ordering::Relaxed);
-    let result = telegram::bot::run(bot, state).await;
+    let result = telegram::bot::run(bot, state, ready.clone()).await;
     ready.store(false, Ordering::Relaxed);
     result
 }
@@ -136,7 +136,7 @@ async fn wait_for_bot_api(
     let Some(host) = parsed.host_str().map(str::to_owned) else {
         return bot.get_me().await.context("getMe failed");
     };
-    let port = parsed.port().unwrap_or(80);
+    let port = parsed.port_or_known_default().unwrap_or(443);
     let deadline = std::time::Instant::now() + config.bot_api_wait;
     let mut backoff = Duration::from_millis(250);
 
