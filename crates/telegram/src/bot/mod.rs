@@ -30,6 +30,9 @@ use tracing::{error, info, warn};
 async fn handle_update(bot: Bot, update: Update, state: AppState) -> HandlerResult {
     match update.kind {
         UpdateKind::Message(message) => handlers::handle_message(state, bot, message).await,
+        UpdateKind::ChannelPost(message) => {
+            handlers::handle_channel_post(state, bot, message).await
+        }
         UpdateKind::CallbackQuery(query) => callbacks::handle_callback(state, bot, query).await,
         UpdateKind::InlineQuery(query) => inline::handle_inline(state, bot, query).await,
         UpdateKind::ChosenInlineResult(result) => inline::handle_chosen(state, bot, result).await,

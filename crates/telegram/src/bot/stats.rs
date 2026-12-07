@@ -155,7 +155,7 @@ fn collage_grid_keyboard(lang: Lang, kind: StatsKind, period: StatsPeriod) -> In
 /// Edit the existing `/profile` message in place when navigating the menu.
 /// `kind = None` rebuilds the first level (the back button).
 pub async fn handle_collage_menu_callback(
-    state: &AppState,
+    _state: &AppState,
     bot: &Bot,
     query: &CallbackQuery,
     user: &UserRecord,
@@ -165,11 +165,6 @@ pub async fn handle_collage_menu_callback(
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
-    // Group opt-in gate, same as the /profile, /collage and genre command paths.
-    if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
-        send::send_html(bot, message.chat.id, i18n::private_only(user.lang)).await?;
-        return Ok(());
-    }
     let markup = match kind {
         Some(kind) => collage_grid_keyboard(user.lang, kind, period),
         None => collage_kind_keyboard(user.lang, period),
@@ -750,11 +745,6 @@ pub async fn handle_genre_chart_callback(
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
-    // Group opt-in gate, same as the collage callback and the /genres command.
-    if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
-        send::send_html(bot, message.chat.id, i18n::private_only(user.lang)).await?;
-        return Ok(());
-    }
     send_genre_chart(
         state,
         bot,
@@ -780,11 +770,6 @@ pub async fn handle_collage_callback(
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
-    // Group opt-in gate, same as the /profile and /collage command path.
-    if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
-        send::send_html(bot, message.chat.id, i18n::private_only(user.lang)).await?;
-        return Ok(());
-    }
     let Some(context) = context(bot, message.chat.id, query.from.id.0 as i64, user).await? else {
         return Ok(());
     };

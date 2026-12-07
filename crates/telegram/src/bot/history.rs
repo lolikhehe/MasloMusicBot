@@ -251,10 +251,6 @@ pub async fn handle_dynamics_callback(
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
-    if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
-        crate::bot::send::send_html(bot, message.chat.id, i18n::private_only(user.lang)).await?;
-        return Ok(());
-    }
     let user_id = query.from.id.0 as i64;
     send_dynamics(state, bot, message.chat.id, user_id, user.lang, period).await
 }

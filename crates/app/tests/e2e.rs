@@ -522,7 +522,7 @@ async fn two_replicas_share_selections_and_rate_limits() {
 }
 
 #[tokio::test]
-async fn convert_normalize_and_group_mode_gate() {
+async fn convert_normalize_and_group_auto_behavior() {
     let bot = spawn_bot().await;
     let db = Db::connect(&database_url()).await.expect("db");
     inject_text(&bot.api, 900, 901, "/convert mp3");
@@ -555,94 +555,45 @@ async fn convert_normalize_and_group_mode_gate() {
         })
     };
 
-    // Seed a cached track so we can verify automatic link handling in an
-    // enabled group without hitting external YouTube servers.
+    // Seed a cached track so we can verify automatic link handling in a new
+    // group without hitting external YouTube servers.
     let auto_key = providers::key_from_input("https://youtu.be/e2e_grp_auto");
     let auto_track = common_domain_track(&auto_key);
     db.put_track(&auto_track, 192, Some(1_234_567), None, None)
         .await
         .expect("put cached group auto track");
 
-    // Plain non-command chatter AND music links in a disabled group (e.g., when
-    // the bot is an admin in a channel-linked discussion chat) must be ignored
-    // silently, followed by `/me` which is rejected until `/groupmode on`.
+    // A newly joined group works immediately without `/groupmode on`, while
+    // casual chatter, non-music links, commands for other bots, and unknown
+    // commands stay completely silent.
     let before = messages(&bot.api).len();
     {
         let mut updates = bot.api.shared.updates.lock().expect("updates");
-        updates.push_back(group_msg(908, "just normal chat chatter"));
-        updates.push_back(group_msg(909, "https://youtu.be/e2e_grp_auto"));
-        updates.push_back(group_msg(910, "/me"));
-    }
-    wait_until(10_000, || async { messages(&bot.api).len() > before })
-        .await
-        .expect("group message was not answered");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        messages(&bot.api).len(),
-        before + 1,
-        "plain group chatter and links in disabled group must not trigger replies"
-    );
-    assert!(
-        bot.api.shared.audios.lock().expect("audios").is_empty(),
-        "disabled group must not send audio for pasted music links"
-    );
-    let last = messages(&bot.api).last().expect("answer")["text"]
-        .as_str()
-        .unwrap_or("")
-        .to_owned();
-    assert!(
-        last.contains("/groupmode on")
-            && (last.contains("disabled in this group") || last.contains("вимкнений у цій групі")),
-        "disabled group must explain how to enable without misleading private-only claim: {last}"
-    );
-
-    let before = messages(&bot.api).len();
-    bot.api
-        .shared
-        .updates
-        .lock()
-        .expect("updates")
-        .push_back(serde_json::json!({
-            "update_id": 920,
-            "message": {
-                "message_id": 920,
-                "date": 1_700_000_000u64,
-                "chat": {"id": group_id, "type": "group", "title": "Test group"},
-                "sender_chat": {"id": group_id, "type": "group", "title": "Test group"},
-                "from": {"id": 1_087_968_824, "is_bot": true, "first_name": "Group", "username": "GroupAnonymousBot"},
-                "text": "/groupmode on"
-            }
-        }));
-    wait_until(10_000, || async { messages(&bot.api).len() > before })
-        .await
-        .expect("anonymous admin /groupmode on was not answered");
-    let before = messages(&bot.api).len();
-    {
-        let mut updates = bot.api.shared.updates.lock().expect("updates");
-        updates.push_back(group_msg(911, "still normal chat chatter"));
+        updates.push_back(group_msg(911, "just normal chat chatter"));
         updates.push_back(group_msg(912, "check https://example.com/news"));
         updates.push_back(group_msg(913, "/me@other_bot"));
-        updates.push_back(group_msg(914, "/me"));
-        updates.push_back(group_msg(915, "/trk"));
-        updates.push_back(group_msg(916, "listen to https://youtu.be/e2e_grp_auto"));
+        updates.push_back(group_msg(914, "/unknowncmd"));
+        updates.push_back(group_msg(915, "/me"));
+        updates.push_back(group_msg(916, "/trk"));
+        updates.push_back(group_msg(917, "listen to https://youtu.be/e2e_grp_auto"));
     }
     wait_until(10_000, || async {
         messages(&bot.api).len() >= before + 2
             && !bot.api.shared.audios.lock().expect("audios").is_empty()
     })
     .await
-    .expect("enabled group did not answer /me, /trk, and auto-link");
+    .expect("group did not answer /me, /trk, and auto-link");
     tokio::time::sleep(Duration::from_millis(200)).await;
     let recent_msgs = messages(&bot.api)[before..].to_vec();
     assert_eq!(
         recent_msgs.len(),
         2,
-        "only /me and /trk should send text replies in an enabled group: {recent_msgs:?}"
+        "only /me and /trk should send text replies in a group: {recent_msgs:?}"
     );
     assert_eq!(
         bot.api.shared.audios.lock().expect("audios").len(),
         1,
-        "music link in enabled group must automatically send the track audio"
+        "music link in group must automatically send the track audio"
     );
     let recent: Vec<String> = messages(&bot.api)[before..]
         .iter()
@@ -652,11 +603,11 @@ async fn convert_normalize_and_group_mode_gate() {
         recent
             .iter()
             .any(|t| t.contains("Your stats") || t.contains("Ваша статистика")),
-        "enabled group must get /me stats: {recent:?}"
+        "group must get /me stats: {recent:?}"
     );
     assert!(
         recent.iter().any(|t| t.contains("/trk")),
-        "bare /trk must show usage in enabled group: {recent:?}"
+        "bare /trk must show usage in group: {recent:?}"
     );
 }
 
@@ -850,18 +801,18 @@ async fn worker_down_jobs_queue_up() {
 }
 
 #[tokio::test]
-async fn my_chat_member_sends_group_welcome_when_disabled_and_silent_when_enabled() {
+async fn my_chat_member_welcomes_groups_and_stays_silent_in_channels() {
     let bot = spawn_bot().await;
-    let db = Db::connect(&database_url()).await.expect("db");
 
     let my_chat_member_update = |update_id: u64,
                                  chat_id: i64,
+                                 chat_type: &str,
                                  old_status: &str,
                                  new_status: &str| {
         serde_json::json!({
             "update_id": update_id,
             "my_chat_member": {
-                "chat": {"id": chat_id, "type": "group", "title": "Welcome group"},
+                "chat": {"id": chat_id, "type": chat_type, "title": "Welcome chat"},
                 "from": {"id": 902, "is_bot": false, "first_name": "Tester", "language_code": "en"},
                 "date": 1_700_000_000u64,
                 "old_chat_member": {
@@ -876,45 +827,97 @@ async fn my_chat_member_sends_group_welcome_when_disabled_and_silent_when_enable
         })
     };
 
-    let disabled_group = -70_000_000 - (std::process::id() as i64 % 100_000);
-    let enabled_group = disabled_group - 1;
-    db.set_chat_enabled(enabled_group, true, 902)
-        .await
-        .expect("enable group");
+    let group_id = -70_000_000 - (std::process::id() as i64 % 100_000);
+    let channel_id = -100_700_000_000 - (std::process::id() as i64 % 100_000);
 
     let before = messages(&bot.api).len();
     {
         let mut updates = bot.api.shared.updates.lock().expect("updates");
         updates.push_back(my_chat_member_update(
             9_500,
-            enabled_group,
+            channel_id,
+            "channel",
             "left",
-            "member",
+            "administrator",
         ));
         updates.push_back(my_chat_member_update(
-            9_501,
-            disabled_group,
-            "left",
-            "member",
+            9_501, group_id, "group", "left", "member",
         ));
     }
 
     wait_until(10_000, || async { messages(&bot.api).len() > before })
         .await
-        .expect("disabled group welcome was not sent");
+        .expect("group welcome was not sent");
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let sent = messages(&bot.api)[before..].to_vec();
     assert_eq!(
         sent.len(),
         1,
-        "already-enabled group must stay silent on MyChatMember: {sent:?}"
+        "channel join must stay silent while group gets welcome: {sent:?}"
     );
-    assert_eq!(sent[0]["chat_id"].as_i64(), Some(disabled_group));
+    assert_eq!(sent[0]["chat_id"].as_i64(), Some(group_id));
     let welcome = sent[0]["text"].as_str().unwrap_or("");
     assert!(
-        welcome.contains("/groupmode on") && welcome.contains("disabled by default"),
-        "expected group_added_welcome text, got: {welcome}"
+        welcome.contains("/trk") && !welcome.contains("/groupmode"),
+        "expected updated group_added_welcome text, got: {welcome}"
+    );
+}
+
+#[tokio::test]
+async fn channel_post_delivers_music_link_silently() {
+    let bot = spawn_bot().await;
+    let db = Db::connect(&database_url()).await.expect("db");
+
+    let channel_id = -100_900_000_000 - (std::process::id() as i64 % 100_000);
+    let key = providers::key_from_input("https://youtu.be/e2e_chan_auto");
+    let track = common_domain_track(&key);
+    db.put_track(&track, 192, Some(1_234_567), None, None)
+        .await
+        .expect("put cached channel track");
+
+    let channel_post = |update_id: u64, text: &str| -> Value {
+        serde_json::json!({
+            "update_id": update_id,
+            "channel_post": {
+                "message_id": update_id,
+                "date": 1_700_000_000u64,
+                "chat": {"id": channel_id, "type": "channel", "title": "Music Channel"},
+                "text": text
+            }
+        })
+    };
+
+    let before_msgs = messages(&bot.api).len();
+    let before_audios = bot.api.shared.audios.lock().expect("audios").len();
+    {
+        let mut updates = bot.api.shared.updates.lock().expect("updates");
+        updates.push_back(channel_post(9_600, "New album release tonight!"));
+        updates.push_back(channel_post(9_601, "https://youtu.be/e2e_chan_auto"));
+    }
+
+    wait_until(10_000, || async {
+        bot.api.shared.audios.lock().expect("audios").len() > before_audios
+    })
+    .await
+    .expect("channel post audio was not delivered");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let sent_audios = bot.api.shared.audios.lock().expect("audios")[before_audios..].to_vec();
+    assert_eq!(sent_audios.len(), 1);
+    assert!(
+        sent_audios[0]["chat_id"].as_i64() == Some(channel_id)
+            || sent_audios[0].to_string().contains(&channel_id.to_string()),
+        "expected audio to be sent to channel {channel_id}, got: {:?}",
+        sent_audios[0]
+    );
+    assert!(
+        messages(&bot.api)[before_msgs..].is_empty(),
+        "channel delivery must not emit text/status messages"
+    );
+    assert!(
+        db.user_by_id(channel_id).await.expect("db query").is_none(),
+        "negative channel id must never be inserted into users table"
     );
 }
 

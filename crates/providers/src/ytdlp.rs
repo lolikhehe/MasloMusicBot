@@ -893,11 +893,45 @@ fn classify_failure(stderr: &str, timeout: Duration, max_bytes: u64) -> Download
     }
 }
 
+fn redact_urls(input: &str) -> String {
+    if !input.contains("http://") && !input.contains("https://") {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest
+        .find("https://")
+        .into_iter()
+        .chain(rest.find("http://"))
+        .min()
+    {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let url_end = after
+            .find(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',')
+            })
+            .unwrap_or(after.len());
+        let url = &after[..url_end];
+        if let Some(q_idx) = url.find(['?', '#']) {
+            out.push_str(&url[..q_idx]);
+            let sep = &url[q_idx..q_idx + 1];
+            out.push_str(sep);
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(url);
+        }
+        rest = &after[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn trim_log(value: &str) -> String {
     const KEEP: usize = 2000;
-    let value = value.trim();
+    let value = redact_urls(value.trim());
     if value.len() <= KEEP {
-        return value.to_owned();
+        return value;
     }
     // Byte slicing must land on a char boundary: stderr can contain non-ASCII
     // titles and yt-dlp messages, and slicing inside a code point panics.
@@ -1037,5 +1071,28 @@ mod tests {
         assert!(trimmed.starts_with('b'));
         assert_eq!(trimmed.len(), 1999);
         assert_eq!(trim_log("short"), "short");
+    }
+
+    #[test]
+    fn redact_urls_strips_signed_queries_and_preserves_http_status() {
+        let sc = "ERROR: HTTP error during download: HTTP status 401 for https://api-v2.soundcloud.com/media/stream?track_authorization=secret.jwt.token";
+        let redacted_sc = redact_urls(sc);
+        assert_eq!(
+            redacted_sc,
+            "ERROR: HTTP error during download: HTTP status 401 for https://api-v2.soundcloud.com/media/stream?[redacted]"
+        );
+        assert!(!redacted_sc.contains("secret.jwt.token"));
+
+        let yt = "ERROR: HTTP error during download: HTTP status 403 for https://rr3.googlevideo.com/videoplayback?expire=179&sig=abc123&ip=1.2.3.4 (retrying)";
+        let redacted_yt = trim_log(yt);
+        assert_eq!(
+            redacted_yt,
+            "ERROR: HTTP error during download: HTTP status 403 for https://rr3.googlevideo.com/videoplayback?[redacted] (retrying)"
+        );
+        assert!(!redacted_yt.contains("sig=abc123"));
+        assert_eq!(
+            redact_urls("plain https://example.com/watch"),
+            "plain https://example.com/watch"
+        );
     }
 }

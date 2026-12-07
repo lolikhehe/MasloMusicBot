@@ -12,9 +12,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "🎵 <b>音乐机器人</b>\n\n发送歌曲链接、专辑链接，或直接输入 <code>艺人 — 标题</code>。我会找到这首歌，并以带标签和封面的音频发送给你。\n\n你也可以在任意聊天中内联使用我：输入 <code>@this_bot song</code>。",
             )
         }
-        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
+        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Groups, supergroups &amp; channels: works automatically — music links &amp; commands work in groups; music links &amp; /trk work silently in channels.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
             Some(
-                "<b>使用说明</b>\n\n• 私聊：发送链接或 <code>艺人 — 标题</code>。\n• 内联：在任意聊天中输入 <code>@this_bot query</code>。连接 ListenBrainz 后，空查询会推荐你正在播放的歌曲。\n• 专辑和歌单会逐首下载并显示进度消息。使用 <code>/alb &lt;name&gt;</code> 可按标题查找专辑。\n• 重复的请求将从缓存中提供。\n\n<b>命令</b>\n/start — 关于本机器人\n/help — 本帮助\n/settings — 语言、音质（kbps 或 FLAC 无损）、来源、标签、统计与自动删除\n/alb &lt;name&gt; — 搜索专辑、查看乐队/专辑简介并下载\n/lb [nick|off] — 连接 ListenBrainz（空的内联查询会推荐你正在播放的歌曲）\n/import [list] — 导入歌单；不带参数时，将下一条消息（文件或“艺人 – 标题”行）作为列表\n/profile [period] — 听歌统计与热门曲目（ListenBrainz 或本地记录；在 /settings 中启用）\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — 热门榜单 PNG 拼贴图（ListenBrainz 或本地记录）\n/genres [5..20] [period] — 根据下载记录生成流派图表（在 /settings 中启用分析器）\n/lyrics [Artist — Title] — 从公开来源获取歌词（无参数：最近一首歌曲；或回复音频消息）\n/changelog — 显示更新日志\n/me — 你自己的计数和喜爱的流派\n/queue — 最近的下载任务\n/cancel &lt;id&gt; — 取消正在进行的下载\n/stop — 立即取消你所有正在进行的操作\n/convert auto|m4a|mp3|flac|opus — 输出格式；回复某首歌曲可仅转换该首\n/normalize on|off — ffmpeg 响度均衡处理\n/playlist &lt;name&gt; — 搜索公开歌单\n/fav — 你收藏的 ⭐ 歌曲（点歌曲下的 ☆ 即可收藏）\n/similar — 回复我的一首歌曲：最多 10 首相似歌曲\n/artist &lt;名字&gt; — 某位艺人的热门歌曲\n/cover — 回复我的一首歌曲：全尺寸专辑封面\n/albums — 你保存的专辑\n/recognize — 回复音频文件：通过声音识别\n/groupmode on|off — 管理员：允许本机器人在本群使用\n/history [period] — 你最近的收听历史\n/dynamics [period] — 流派随时间变化的图表\n/digest daily|weekly|off — 向你私聊发送个人摘要\n/digest quiet HH-HH|off — 以 UTC 表示的静默时段\n/digest status — 当前计划",
+                "<b>使用说明</b>\n\n• 私聊：发送链接或 <code>艺人 — 标题</code>。\n• 群组、超级群组和频道：自动启用 — 群组支持命令和音乐链接；频道中会自动静默处理单曲链接和 /trk。\n• 内联：在任意聊天中输入 <code>@this_bot query</code>。连接 ListenBrainz 后，空查询会推荐你正在播放的歌曲。\n• 专辑和歌单会逐首下载并显示进度消息。使用 <code>/alb &lt;name&gt;</code> 可按标题查找专辑。\n• 重复的请求将从缓存中提供。\n\n<b>命令</b>\n/start — 关于本机器人\n/help — 本帮助\n/settings — 语言、音质（kbps 或 FLAC 无损）、来源、标签、统计与自动删除\n/alb &lt;name&gt; — 搜索专辑、查看乐队/专辑简介并下载\n/lb [nick|off] — 连接 ListenBrainz（空的内联查询会推荐你正在播放的歌曲）\n/import [list] — 导入歌单；不带参数时，将下一条消息（文件或“艺人 – 标题”行）作为列表\n/profile [period] — 听歌统计与热门曲目（ListenBrainz 或本地记录；在 /settings 中启用）\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — 热门榜单 PNG 拼贴图（ListenBrainz 或本地记录）\n/genres [5..20] [period] — 根据下载记录生成流派图表（在 /settings 中启用分析器）\n/lyrics [Artist — Title] — 从公开来源获取歌词（无参数：最近一首歌曲；或回复音频消息）\n/changelog — 显示更新日志\n/me — 你自己的计数和喜爱的流派\n/queue — 最近的下载任务\n/cancel &lt;id&gt; — 取消正在进行的下载\n/stop — 立即取消你所有正在进行的操作\n/convert auto|m4a|mp3|flac|opus — 输出格式；回复某首歌曲可仅转换该首\n/normalize on|off — ffmpeg 响度均衡处理\n/playlist &lt;name&gt; — 搜索公开歌单\n/fav — 你收藏的 ⭐ 歌曲（点歌曲下的 ☆ 即可收藏）\n/similar — 回复我的一首歌曲：最多 10 首相似歌曲\n/artist &lt;名字&gt; — 某位艺人的热门歌曲\n/cover — 回复我的一首歌曲：全尺寸专辑封面\n/albums — 你保存的专辑\n/recognize — 回复音频文件：通过声音识别\n/history [period] — 你最近的收听历史\n/dynamics [period] — 流派随时间变化的图表\n/digest daily|weekly|off — 向你私聊发送个人摘要\n/digest quiet HH-HH|off — 以 UTC 表示的静默时段\n/digest status — 当前计划",
             )
         }
         "{base}\n\n<b>Admin</b>\n/stats — counters\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;key or url&gt;\n/broadcast &lt;text&gt; — one-off notice to all known users" => {
@@ -100,11 +100,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Usage: <code>/normalize on|off</code> (ffmpeg loudnorm, opt-in)." => {
             Some("用法：<code>/normalize on|off</code>（ffmpeg loudnorm，需手动开启）。")
         }
-        "Admin only. Usage: <code>/groupmode on|off</code>" => {
-            Some("仅限管理员。用法：<code>/groupmode on|off</code>")
-        }
-        "✅ Group mode enabled." => Some("✅ 群组模式已开启。"),
-        "🛑 Group mode disabled." => Some("🛑 群组模式已关闭。"),
         "🔎 Searching public playlists…" => Some("🔎 正在搜索公开歌单…"),
         "Playlists" => Some("歌单"),
         "😕 No public playlists found." => Some("😕 未找到公开歌单。"),
@@ -197,11 +192,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "⛔ Admins only." => Some("⛔ 仅限管理员。"),
         "⏳ Too many requests. Limit: {per_minute} per minute." => {
             Some("⏳ 请求过于频繁。限制：每分钟 {per_minute} 次。")
-        }
-        "ℹ️ Bot is disabled in this group. An admin can enable it with /groupmode on, or message me in a private chat." => {
-            Some(
-                "ℹ️ 本机器人在当前群组已禁用。管理员可使用 /groupmode on 启用，或私聊向我发送请求。",
-            )
         }
         "🔒 This track is private or requires signing in, so I cannot download it." => {
             Some("🔒 这首歌是私密的或需要登录，因此我无法下载。")
@@ -453,12 +443,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "🛑 Feed <b>{title}</b> stopped responding and was disabled. Remove it with /pod del." => {
             Some("🛑 订阅源 <b>{title}</b> 已停止响应并被禁用。请使用 /pod del 移除。")
         }
-        "👋 Hi! Bot is disabled by default in groups. An admin can enable it with:\n/groupmode on\n\nOnce enabled, commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) will work here." => {
+        "👋 Hi! I'm ready to work in this group right away.
+
+Commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) work here automatically." => {
             Some(
-                "👋 你好！机器人在群组中默认处于禁用状态。管理员可使用以下命令启用：\n/groupmode on\n\n启用后，命令（如 /trk、/alb）以及自动识别音乐链接（Spotify、YouTube、Deezer、SoundCloud、Apple Music、Bandcamp）将在本群生效。",
+                "👋 你好！我已准备好在这个群组中使用。
+
+命令（如 /trk、/alb）和音乐链接自动识别（Spotify、YouTube、Deezer、SoundCloud、Apple Music、Bandcamp）现已自动生效。",
             )
         }
-        "ℹ️ /groupmode only works in groups." => Some("ℹ️ /groupmode 仅适用于群组。"),
         "\n/recs — personalized picks\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcast feeds in this chat" => {
             Some(
                 "\n/recs — 个性化推荐\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — 本聊天中的播客订阅",

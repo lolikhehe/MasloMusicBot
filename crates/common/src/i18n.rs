@@ -91,8 +91,8 @@ pub fn start(lang: Lang) -> String {
 pub fn help(lang: Lang, is_admin: bool) -> String {
     let base = pick(
         lang,
-        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule",
-        "<b>Як користуватися</b>\n\n• Приватний чат: надішліть посилання або <code>Виконавець — Назва</code>.\n• Інлайн: <code>@this_bot запит</code> у будь-якому чаті. Порожній запит з підключеним ListenBrainz запропонує те, що грає зараз.\n• Альбоми та плейлисти завантажуються по одному треку з повідомленням про прогрес. Знайти альбом за назвою: <code>/alb &lt;назва&gt;</code>.\n• Повторні запити віддаються з кешу.\n\n<b>Команди</b>\n/start — про бота\n/help — ця довідка\n/settings — мова, якість (kbps або FLAC lossless), джерело, теги, статистика й автовидалення\n/alb &lt;назва&gt; — знайти альбом, переглянути інфо про гурт/альбом і завантажити\n/lb [нік|off] — підключити ListenBrainz (порожній inline-запит запропонує те, що грає зараз)\n/import [список] — імпорт плейлиста; без аргументу наступне повідомлення (файл або рядки «Виконавець – Назва») вважається списком\n/profile [період] — статистика й топ-треки (ListenBrainz або локальна історія; увімкни в /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [період] — PNG-колаж топу (ListenBrainz або локальна історія)\n/genres [5..20] [період] — графік жанрів із твоїх завантажень (увімкни аналізатор у /settings)\n/lyrics [Виконавець — Назва] — текст пісні з публічних джерел (без аргументу: останній трек; або відповідь на аудіо)\n/changelog — показати список змін\n/me — твоя статистика та улюблені жанри\n/queue — останні завантаження\n/cancel &lt;id&gt; — скасувати активне завантаження\n/stop — зупинити всі твої активні дії одразу\n/convert auto|m4a|mp3|flac|opus — формат; відповідь на трек конвертує саме його\n/normalize on|off — вирівнювання гучності ffmpeg\n/playlist &lt;назва&gt; — пошук публічних плейлистів\n/fav — твої збережені ⭐ треки (тапни ☆ під треком, щоб зберегти)\n/similar — відповідь на мій трек: до 10 схожих треків\n/artist &lt;ім'я&gt; — топ треків виконавця\n/cover — відповідь на мій трек: обкладинка альбома у повному розмірі\n/albums — твої збережені альбоми\n/recognize — відповідь на аудіофайл: розпізнати за звучанням\n/groupmode on|off — адмін: дозволити бота в цій групі\n/history [період] — остання історія прослуховувань\n/dynamics [період] — графік динаміки жанрів за часом\n/digest daily|weekly|off — персональний дайджест у приватні повідомлення\n/digest quiet HH-HH|off — тихі години за UTC\n/digest status — поточний розклад дайджесту",
+        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Groups, supergroups &amp; channels: works automatically — music links &amp; commands work in groups; music links &amp; /trk work silently in channels.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule",
+        "<b>Як користуватися</b>\n\n• Приватний чат: надішліть посилання або <code>Виконавець — Назва</code>.\n• Групи, супергрупи та канали: працює автоматично — у групах працюють команди й автолінки; у каналах бот тихо підхоплює посилання на треки та /trk.\n• Інлайн: <code>@this_bot запит</code> у будь-якому чаті. Порожній запит з підключеним ListenBrainz запропонує те, що грає зараз.\n• Альбоми та плейлисти завантажуються по одному треку з повідомленням про прогрес. Знайти альбом за назвою: <code>/alb &lt;назва&gt;</code>.\n• Повторні запити віддаються з кешу.\n\n<b>Команди</b>\n/start — про бота\n/help — ця довідка\n/settings — мова, якість (kbps або FLAC lossless), джерело, теги, статистика й автовидалення\n/alb &lt;назва&gt; — знайти альбом, переглянути інфо про гурт/альбом і завантажити\n/lb [нік|off] — підключити ListenBrainz (порожній inline-запит запропонує те, що грає зараз)\n/import [список] — імпорт плейлиста; без аргументу наступне повідомлення (файл або рядки «Виконавець – Назва») вважається списком\n/profile [період] — статистика й топ-треки (ListenBrainz або локальна історія; увімкни в /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [період] — PNG-колаж топу (ListenBrainz або локальна історія)\n/genres [5..20] [період] — графік жанрів із твоїх завантажень (увімкни аналізатор у /settings)\n/lyrics [Виконавець — Назва] — текст пісні з публічних джерел (без аргументу: останній трек; або відповідь на аудіо)\n/changelog — показати список змін\n/me — твоя статистика та улюблені жанри\n/queue — останні завантаження\n/cancel &lt;id&gt; — скасувати активне завантаження\n/stop — зупинити всі твої активні дії одразу\n/convert auto|m4a|mp3|flac|opus — формат; відповідь на трек конвертує саме його\n/normalize on|off — вирівнювання гучності ffmpeg\n/playlist &lt;назва&gt; — пошук публічних плейлистів\n/fav — твої збережені ⭐ треки (тапни ☆ під треком, щоб зберегти)\n/similar — відповідь на мій трек: до 10 схожих треків\n/artist &lt;ім'я&gt; — топ треків виконавця\n/cover — відповідь на мій трек: обкладинка альбома у повному розмірі\n/albums — твої збережені альбоми\n/recognize — відповідь на аудіофайл: розпізнати за звучанням\n/history [період] — остання історія прослуховувань\n/dynamics [період] — графік динаміки жанрів за часом\n/digest daily|weekly|off — персональний дайджест у приватні повідомлення\n/digest quiet HH-HH|off — тихі години за UTC\n/digest status — поточний розклад дайджесту",
     );
     let base = format!(
         "{base}{}{}",
@@ -318,29 +318,6 @@ pub fn normalize_usage(lang: Lang) -> &'static str {
         "Usage: <code>/normalize on|off</code> (ffmpeg loudnorm, opt-in).",
         "Використання: <code>/normalize on|off</code> (ffmpeg loudnorm, за бажанням).",
     )
-}
-
-pub fn groupmode_usage(lang: Lang) -> &'static str {
-    pick(
-        lang,
-        "Admin only. Usage: <code>/groupmode on|off</code>",
-        "Тільки для адмінів. Використання: <code>/groupmode on|off</code>",
-    )
-}
-
-pub fn groupmode_result(lang: Lang, enabled: bool) -> &'static str {
-    match enabled {
-        true => pick(
-            lang,
-            "✅ Group mode enabled.",
-            "✅ Груповий режим увімкнено.",
-        ),
-        false => pick(
-            lang,
-            "🛑 Group mode disabled.",
-            "🛑 Груповий режим вимкнено.",
-        ),
-    }
 }
 
 pub fn playlist_searching(lang: Lang) -> &'static str {
@@ -868,27 +845,11 @@ pub fn rate_limited(lang: Lang, per_minute: u32) -> String {
     }
 }
 
-pub fn private_only(lang: Lang) -> &'static str {
-    pick(
-        lang,
-        "ℹ️ Bot is disabled in this group. An admin can enable it with /groupmode on, or message me in a private chat.",
-        "ℹ️ Бот у цій групі вимкнено. Адміністратор може увімкнути його командою /groupmode on, або напишіть мені в приватний чат.",
-    )
-}
-
 pub fn group_added_welcome(lang: Lang) -> &'static str {
     pick(
         lang,
-        "👋 Hi! Bot is disabled by default in groups. An admin can enable it with:\n/groupmode on\n\nOnce enabled, commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) will work here.",
-        "👋 Привіт! За замовчуванням у групах бот вимкнено. Адміністратор може увімкнути його командою:\n/groupmode on\n\nПісля цього тут працюватимуть команди (наприклад /trk, /alb) та автопідхоплення музичних посилань (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp).",
-    )
-}
-
-pub fn groupmode_private_only(lang: Lang) -> &'static str {
-    pick(
-        lang,
-        "ℹ️ /groupmode only works in groups.",
-        "ℹ️ Команда /groupmode працює лише в групах.",
+        "👋 Hi! I'm ready to work in this group right away.\n\nCommands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) work here automatically.",
+        "👋 Привіт! Я готовий працювати в цій групі одразу.\n\nКоманди (наприклад /trk, /alb) та автопідхоплення музичних посилань (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) уже працюють автоматично.",
     )
 }
 
@@ -2375,7 +2336,6 @@ mod tests {
             assert!(!user_stats(lang, 1, 2, 3, 3600).is_empty());
             assert!(!convert_usage(lang).is_empty());
             assert!(!normalize_usage(lang).is_empty());
-            assert!(!groupmode_usage(lang).is_empty());
             assert!(!playlist_usage(lang).is_empty());
             assert!(!playlist_searching(lang).is_empty());
             assert!(!playlist_results(lang, "x", 1).is_empty());
@@ -2479,14 +2439,13 @@ mod tests {
     }
 
     #[test]
-    fn group_messages_mention_groupmode_without_misleading_copy() {
+    fn group_welcome_and_help_reflect_auto_group_channel_support() {
         for lang in Lang::ALL {
-            let blocked = private_only(lang);
-            assert!(blocked.contains("/groupmode on"), "{lang:?}: {blocked}");
-            assert!(!blocked.contains("Commands work here too"), "{lang:?}");
             let welcome = group_added_welcome(lang);
-            assert!(welcome.contains("/groupmode on"), "{lang:?}: {welcome}");
-            assert!(!groupmode_private_only(lang).is_empty(), "{lang:?}");
+            assert!(welcome.contains("/trk"), "{lang:?}: {welcome}");
+            assert!(!welcome.contains("/groupmode"), "{lang:?}: {welcome}");
+            let h = help(lang, true);
+            assert!(!h.contains("/groupmode"), "{lang:?}: {h}");
         }
     }
 }

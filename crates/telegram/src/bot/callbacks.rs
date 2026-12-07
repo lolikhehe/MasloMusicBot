@@ -75,17 +75,6 @@ async fn handle_callback_inner(state: AppState, bot: Bot, query: CallbackQuery) 
         return Ok(());
     }
 
-    if let Some(message) = query.regular_message()
-        && !message.chat.is_private()
-        && !state.chat_allowed(message.chat.id.0).await?
-    {
-        let _ = bot
-            .answer_callback_query(query.id.clone())
-            .text(i18n::private_only(user.lang))
-            .await;
-        return Ok(());
-    }
-
     let Some(data) = query.data.as_deref() else {
         let _ = bot.answer_callback_query(query.id.clone()).await;
         return Ok(());

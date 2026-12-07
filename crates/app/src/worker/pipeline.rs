@@ -4,7 +4,7 @@
 
 use crate::WorkerState;
 use crate::guard::JobGuard;
-use common::domain::{Album, AlbumRef, Provider, TrackRequest};
+use common::domain::{Album, AlbumRef, Provider, TrackRequest, UserRecord};
 use common::error::{AppError, DownloadError};
 use common::i18n;
 use downloader::MAX_ZIP_TRACKS;
@@ -28,6 +28,7 @@ pub enum JobSpec {
     Track {
         request: TrackRequest,
         chat_id: i64,
+        silent: bool,
     },
     Album {
         album: Album,
@@ -46,6 +47,8 @@ pub enum JobSpec {
 struct TrackPayload {
     chat_id: i64,
     request: TrackRequest,
+    #[serde(default)]
+    silent: bool,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +76,7 @@ pub fn decode_claimed(job: &ClaimedJob) -> anyhow::Result<JobSpec> {
             Ok(JobSpec::Track {
                 request: parsed.request,
                 chat_id: parsed.chat_id,
+                silent: parsed.silent,
             })
         }
         "album" => {
@@ -156,7 +160,11 @@ pub async fn execute(ws: WorkerState, job: ClaimedJob) -> anyhow::Result<()> {
         }
     };
     let outcome = match spec {
-        JobSpec::Track { request, chat_id } => execute_track(&ws, &guard, request, chat_id).await,
+        JobSpec::Track {
+            request,
+            chat_id,
+            silent,
+        } => execute_track(&ws, &guard, request, chat_id, silent).await,
         JobSpec::Album {
             album,
             chat_id,
@@ -190,15 +198,25 @@ async fn execute_track(
     guard: &JobGuard,
     request: TrackRequest,
     chat_id: i64,
+    silent: bool,
 ) -> anyhow::Result<()> {
     let db = &ws.app.db;
-    let Some(user) = db.user_by_id(guard.user_id).await? else {
-        guard.finish("failed", Some("user not found")).await;
-        return Ok(());
+    let user = if guard.user_id < 0 || silent {
+        UserRecord::default_for(ws.app.config.default_lang)
+    } else {
+        let Some(user) = db.user_by_id(guard.user_id).await? else {
+            guard.finish("failed", Some("user not found")).await;
+            return Ok(());
+        };
+        user
     };
     let lang = user.lang;
     let chat = ChatId(chat_id);
-    let status = send::send_html(&ws.bot, chat, i18n::downloading(lang)).await?;
+    let status = if silent {
+        None
+    } else {
+        Some(send::send_html(&ws.bot, chat, i18n::downloading(lang)).await?)
+    };
 
     let outcome = deliver_track_inner(
         &ws.app,
@@ -215,17 +233,23 @@ async fn execute_track(
         Ok(_) => {
             publish_speed(ws, db).await;
             guard.finish("done", None).await;
-            let _ = ws.bot.delete_message(chat, status.id).await;
+            if let Some(status) = status {
+                let _ = ws.bot.delete_message(chat, status.id).await;
+            }
         }
         Err(error) => {
             if guard.cancelled().await {
                 guard.finish("cancelled", None).await;
-                let _ = edit_html(&ws.bot, chat, status.id, i18n::job_cancelled(lang)).await;
+                if let Some(status) = status {
+                    let _ = edit_html(&ws.bot, chat, status.id, i18n::job_cancelled(lang)).await;
+                }
             } else {
                 let safe_error = short_error(error);
                 guard.finish("failed", Some(&safe_error)).await;
-                let text = handlers::error_text(lang, error);
-                let _ = edit_html(&ws.bot, chat, status.id, text).await;
+                if let Some(status) = status {
+                    let text = handlers::error_text(lang, error);
+                    let _ = edit_html(&ws.bot, chat, status.id, text).await;
+                }
                 warn!(error = %safe_error, job_id = %guard.id, "worker track delivery failed");
             }
         }

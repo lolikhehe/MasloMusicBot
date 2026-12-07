@@ -614,6 +614,28 @@ pub struct UserRecord {
     pub auto_delete_hours: Option<i32>,
 }
 
+impl UserRecord {
+    /// Default synthetic user settings for anonymous/channel contexts where no
+    /// per-user row exists in Postgres.
+    pub fn default_for(lang: Lang) -> Self {
+        Self {
+            lang,
+            quality: 192,
+            banned: false,
+            search_source: Provider::YouTube,
+            tags_enabled: true,
+            lastfm_user: None,
+            hq_cover: false,
+            lastfm_stats: false,
+            genre_analysis: false,
+            album_info: false,
+            audio_format: "auto".to_owned(),
+            normalize_audio: false,
+            auto_delete_hours: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedTrack {
     pub key: TrackKey,

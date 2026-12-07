@@ -141,27 +141,74 @@ impl ExternalResolver {
         let track_url = source_url
             .map(str::to_owned)
             .unwrap_or_else(|| format!("https://open.spotify.com/track/{id}"));
-        let body: SpotifyOEmbed = self
-            .get_json(
-                self.client
-                    .get("https://open.spotify.com/oembed")
-                    .query(&[("url", track_url.as_str())]),
-                "Spotify oEmbed",
-                true,
-            )
-            .await?;
-        let title = clean_title(&body.title);
-        if title.is_empty() {
-            return Err(DownloadError::NotFound);
+        let page_url = format!("https://open.spotify.com/track/{id}");
+        let oembed_fut = self.get_json::<SpotifyOEmbed>(
+            self.client
+                .get("https://open.spotify.com/oembed")
+                .query(&[("url", track_url.as_str())]),
+            "Spotify oEmbed",
+            true,
+        );
+        let html_fut = self.fetch_spotify_html(&page_url);
+        let (oembed_res, html_meta) = tokio::join!(oembed_fut, html_fut);
+
+        match oembed_res {
+            Ok(body) => {
+                let mut title = clean_title(&body.title);
+                let mut performer = non_empty_str(body.author_name);
+                let mut thumbnail_url = non_empty_str(body.thumbnail_url);
+                let mut album = None;
+                let mut duration_secs = None;
+                if let Some(html) = html_meta {
+                    if title.is_empty() {
+                        title = html.title;
+                    }
+                    if performer.is_none() {
+                        performer = html.performer;
+                    }
+                    album = html.album;
+                    duration_secs = html.duration_secs;
+                    if thumbnail_url.is_none() {
+                        thumbnail_url = html.thumbnail_url;
+                    }
+                }
+                if title.is_empty() {
+                    return Err(DownloadError::NotFound);
+                }
+                Ok(TrackMeta {
+                    title,
+                    performer,
+                    album,
+                    duration_secs,
+                    thumbnail_url,
+                    genres: Vec::new(),
+                })
+            }
+            Err(err) => {
+                if let Some(html) = html_meta
+                    && !html.title.is_empty()
+                {
+                    return Ok(html);
+                }
+                Err(err)
+            }
         }
-        Ok(TrackMeta {
-            title,
-            performer: non_empty_str(body.author_name),
-            album: None,
-            duration_secs: None,
-            thumbnail_url: non_empty_str(body.thumbnail_url),
-            genres: Vec::new(),
-        })
+    }
+
+    async fn fetch_spotify_html(&self, url: &str) -> Option<TrackMeta> {
+        let response = self
+            .client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let bytes = crate::http::read_bounded(response, 512 * 1024).await.ok()?;
+        let html = String::from_utf8_lossy(&bytes);
+        Some(parse_spotify_html(&html))
     }
 
     async fn apple_track(&self, id: &str) -> Result<TrackMeta, DownloadError> {
@@ -777,6 +824,238 @@ fn clean_title(title: &str) -> String {
         .unwrap_or(title)
         .trim()
         .to_owned()
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';')
+            && semi <= 12
+        {
+            let entity = &after[1..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[amp + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'<')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            break;
+        }
+        if bytes[i] != b'=' {
+            if i == name_start {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let value = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let val = &tag[val_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            val
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            &tag[val_start..i]
+        };
+        if name.eq_ignore_ascii_case(attr_name) {
+            return Some(decode_html_entities(value));
+        }
+    }
+    None
+}
+
+fn find_meta_tag_end(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+fn parse_spotify_page_title(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    let without_suffix = trimmed
+        .strip_suffix("| Spotify")
+        .or_else(|| trimmed.strip_suffix("| spotify"))
+        .unwrap_or(trimmed)
+        .trim();
+    for sep in [" - song and lyrics by ", " - song by "] {
+        if let Some((title, artist)) = without_suffix.split_once(sep) {
+            return (
+                non_empty_str(Some(title.to_owned())),
+                non_empty_str(Some(artist.to_owned())),
+            );
+        }
+    }
+    (non_empty_str(Some(without_suffix.to_owned())), None)
+}
+
+fn parse_spotify_html(html: &str) -> TrackMeta {
+    let mut og_title: Option<String> = None;
+    let mut musician: Option<String> = None;
+    let mut og_description: Option<String> = None;
+    let mut duration_secs: Option<u32> = None;
+    let mut og_image: Option<String> = None;
+
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<meta") {
+        let start = pos + rel;
+        let next_byte = html.as_bytes().get(start + 5).copied();
+        if !matches!(next_byte, Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            pos = start + 5;
+            continue;
+        }
+        let Some(tag_len) = find_meta_tag_end(&html[start..]) else {
+            break;
+        };
+        let tag = &html[start..start + tag_len];
+        let key = parse_html_attr(tag, "property")
+            .or_else(|| parse_html_attr(tag, "name"))
+            .map(|k| k.trim().to_ascii_lowercase());
+        if let (Some(key), Some(content)) = (key, parse_html_attr(tag, "content")) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                match key.as_str() {
+                    "og:title" if og_title.is_none() => og_title = Some(trimmed.to_owned()),
+                    "music:musician_description" if musician.is_none() => {
+                        musician = Some(trimmed.to_owned())
+                    }
+                    "og:description" if og_description.is_none() => {
+                        og_description = Some(trimmed.to_owned())
+                    }
+                    "music:duration" if duration_secs.is_none() => {
+                        duration_secs = trimmed.parse::<u32>().ok().filter(|&d| d > 0);
+                    }
+                    "og:image" if og_image.is_none() => og_image = Some(trimmed.to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        pos = start + tag_len;
+    }
+
+    let (page_title, page_artist) = lower
+        .find("<title")
+        .and_then(|start| {
+            let open_end = html[start..].find('>')? + start + 1;
+            let close = lower[open_end..].find("</title>")? + open_end;
+            let decoded = decode_html_entities(&html[open_end..close]);
+            Some(parse_spotify_page_title(&decoded))
+        })
+        .unwrap_or((None, None));
+
+    let (desc_artist, desc_album) = og_description
+        .as_deref()
+        .map(|desc| {
+            let parts: Vec<&str> = desc.split(" · ").map(str::trim).collect();
+            if parts.len() >= 2 && !parts[0].starts_with("Listen to ") {
+                let artist = non_empty_str(Some(parts[0].to_owned()));
+                let album = if parts.len() >= 3 && !matches!(parts[1], "Song" | "Single" | "EP") {
+                    non_empty_str(Some(parts[1].to_owned()))
+                } else {
+                    None
+                };
+                (artist, album)
+            } else {
+                (None, None)
+            }
+        })
+        .unwrap_or((None, None));
+
+    let title = og_title
+        .map(|t| clean_title(&t))
+        .filter(|t| !t.is_empty())
+        .or(page_title)
+        .unwrap_or_default();
+    let performer = musician.or(desc_artist).or(page_artist);
+
+    TrackMeta {
+        title,
+        performer,
+        album: desc_album,
+        duration_secs,
+        thumbnail_url: og_image,
+        genres: Vec::new(),
+    }
 }
 
 fn upgrade_artwork(url: String) -> String {
@@ -1457,5 +1736,48 @@ mod tests {
             ),
             Some("12345".into())
         );
+    }
+
+    #[test]
+    fn decodes_html_entities_handles_named_and_numeric() {
+        assert_eq!(
+            decode_html_entities("Alison&#x27;s Halo &amp; Friends &quot;Live&quot; &#39;98"),
+            "Alison's Halo & Friends \"Live\" '98"
+        );
+        assert_eq!(decode_html_entities("Plain & unknown;"), "Plain & unknown;");
+    }
+
+    #[test]
+    fn parses_spotify_html_extracts_artist_album_and_duration() {
+        let html = r#"<!DOCTYPE html>
+<html><head>
+<title>Dozen - song and lyrics by Alison&#x27;s Halo | Spotify</title>
+<meta property="og:title" content="Dozen" />
+<meta property="og:description" content="Alison&#x27;s Halo · Eyedazzler · Song · 1998" />
+<meta name="music:musician_description" content="Alison&#x27;s Halo" />
+<meta property="music:duration" content="313" />
+<meta content="https://i.scdn.co/image/cover123" property="og:image" />
+</head></html>"#;
+        let meta = parse_spotify_html(html);
+        assert_eq!(meta.title, "Dozen");
+        assert_eq!(meta.performer.as_deref(), Some("Alison's Halo"));
+        assert_eq!(meta.album.as_deref(), Some("Eyedazzler"));
+        assert_eq!(meta.duration_secs, Some(313));
+        assert_eq!(
+            meta.thumbnail_url.as_deref(),
+            Some("https://i.scdn.co/image/cover123")
+        );
+    }
+
+    #[test]
+    fn parses_spotify_html_falls_back_to_title_and_description() {
+        let html = r#"<html><head>
+<title>Song Title - song by Some Band | Spotify</title>
+<meta property="og:description" content="Some Band · Debut LP · Song · 2021" />
+</head></html>"#;
+        let meta = parse_spotify_html(html);
+        assert_eq!(meta.title, "Song Title");
+        assert_eq!(meta.performer.as_deref(), Some("Some Band"));
+        assert_eq!(meta.album.as_deref(), Some("Debut LP"));
     }
 }

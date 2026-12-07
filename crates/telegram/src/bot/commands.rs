@@ -214,8 +214,6 @@ pub enum Command {
     Cover,
     /// `/pod <RSS/Atom URL>` — subscribe; `/pod list` / `/pod del <n>`.
     Podcast(Option<String>),
-    /// `/groupmode on|off` — admin-only opt-in for this group.
-    GroupMode(Option<String>),
     Unknown(String),
 }
 
@@ -283,7 +281,6 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<Command> {
         "pod" | "podcast" | "подкаст" | "подкасти" => {
             Command::Podcast((!args.is_empty()).then_some(args))
         }
-        "groupmode" | "група" => Command::GroupMode((!args.is_empty()).then_some(args)),
         "ban" => Command::Ban(args.parse::<i64>().ok()),
         "unban" => Command::Unban(args.parse::<i64>().ok()),
         "purge" => Command::Purge((!args.is_empty()).then_some(args)),
@@ -451,36 +448,13 @@ pub async fn handle_command(
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
-    let anonymous_group_admin = matches!(command, Command::GroupMode(_))
-        && msg
-            .sender_chat
-            .as_ref()
-            .is_some_and(|chat| chat.id == msg.chat.id);
-    if user.is_bot && !anonymous_group_admin {
+    if user.is_bot {
         return Ok(());
     }
     let user_id = user.id.0 as i64;
     let preferred =
         Lang::from_telegram_hint(user.language_code.as_deref(), state.config.default_lang);
-    let user_record = if anonymous_group_admin {
-        common::domain::UserRecord {
-            lang: preferred,
-            quality: 320,
-            search_source: Provider::YouTube,
-            tags_enabled: true,
-            lastfm_user: None,
-            hq_cover: false,
-            lastfm_stats: true,
-            banned: false,
-            genre_analysis: true,
-            album_info: false,
-            audio_format: "auto".to_owned(),
-            normalize_audio: false,
-            auto_delete_hours: None,
-        }
-    } else {
-        state.db.ensure_user(user_id, preferred).await?
-    };
+    let user_record = state.db.ensure_user(user_id, preferred).await?;
     let lang = user_record.lang;
     let is_admin = state.config.is_admin(user_id);
 
@@ -1203,42 +1177,6 @@ pub async fn handle_command(
         }
         Command::Podcast(args) => {
             crate::bot::podcast::handle_podcast(state, bot, msg, lang, args).await?;
-        }
-        Command::GroupMode(value) => {
-            if msg.chat.is_private() {
-                send_plain(bot, msg.chat.id, i18n::groupmode_private_only(lang)).await?;
-                return Ok(());
-            }
-            // The static ADMIN_IDS list is not enough: a group owner/admin must
-            // be able to opt the group in. Query Telegram for chat privileges.
-            let chat_admin = msg
-                .sender_chat
-                .as_ref()
-                .is_some_and(|chat| chat.id == msg.chat.id)
-                || matches!(
-                    bot.get_chat_member(msg.chat.id, user.id).await,
-                    Ok(member) if member.is_privileged()
-                );
-            if !is_admin && !chat_admin {
-                send_plain(bot, msg.chat.id, i18n::admin_only(lang)).await?;
-                return Ok(());
-            }
-            let Some(enabled) = value.as_deref().and_then(|value| {
-                match value.trim().to_ascii_lowercase().as_str() {
-                    "on" | "true" | "1" | "увімк" => Some(true),
-                    "off" | "false" | "0" | "вимк" => Some(false),
-                    _ => None,
-                }
-            }) else {
-                send_plain(bot, msg.chat.id, i18n::groupmode_usage(lang)).await?;
-                return Ok(());
-            };
-            state
-                .db
-                .set_chat_enabled(msg.chat.id.0, enabled, user_id)
-                .await?;
-            state.set_chat_allowed_cache(msg.chat.id.0, enabled).await;
-            send_plain(bot, msg.chat.id, i18n::groupmode_result(lang, enabled)).await?;
         }
         Command::Playlist(query) => {
             if !state.limiter.allow(user_id).await? {

@@ -12,9 +12,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "🎵 <b>Music Bot</b>\n\n曲のリンク、アルバムのリンク、あるいは <code>アーティスト — タイトル</code> だけでも送信してください。曲を見つけて、タグとジャケット付きの音声として送ります。\n\nインラインでも使えます。任意のチャットで <code>@this_bot song</code> と入力してください。",
             )
         }
-        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/groupmode on|off — admin: allow the bot in this group\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
+        "<b>How to use</b>\n\n• Private chat: send a link or <code>Artist — Title</code>.\n• Groups, supergroups &amp; channels: works automatically — music links &amp; commands work in groups; music links &amp; /trk work silently in channels.\n• Inline: <code>@this_bot query</code> in any chat. Empty query with ListenBrainz connected proposes what you're playing now.\n• Albums and playlists are downloaded one track at a time with a progress message. Use <code>/alb &lt;name&gt;</code> to find an album by title.\n• Repeat requests are served from cache.\n\n<b>Commands</b>\n/start — about the bot\n/help — this help\n/settings — language, quality (kbps or FLAC lossless), source, tags, stats and auto-delete\n/alb &lt;name&gt; — find an album, view band/album info and download it\n/lb [nick|off] — connect ListenBrainz (empty inline query suggests what you're playing)\n/import [list] — import a playlist; with no argument the next message (file or Artist – Title lines) is used\n/profile [period] — listening stats and top tracks (ListenBrainz or local history; enable in /settings)\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — PNG chart of top items (ListenBrainz or local history)\n/genres [5..20] [period] — genre chart from your downloads (enable the analyzer in /settings)\n/lyrics [Artist — Title] — song lyrics from public sources (no argument: last track; or reply to an audio)\n/changelog — show the release notes\n/me — your own counters and favourite genres\n/queue — recent download jobs\n/cancel &lt;id&gt; — cancel an active download\n/stop — cancel all your active actions at once\n/convert auto|m4a|mp3|flac|opus — output format; reply to a track to convert that one\n/normalize on|off — ffmpeg loudnorm pass\n/playlist &lt;name&gt; — search public playlists\n/fav — your saved ⭐ tracks (tap ☆ under a track to save it)\n/similar — reply to one of my tracks: up to 10 similar tracks\n/artist &lt;name&gt; — top tracks of an artist\n/cover — reply to one of my tracks: full-size album cover\n/albums — your saved albums\n/recognize — reply to an audio file: identify it by sound\n/history [period] — your recent listening history\n/dynamics [period] — genre dynamics over time chart\n/digest daily|weekly|off — personal digest to your private chat\n/digest quiet HH-HH|off — quiet hours in UTC\n/digest status — current digest schedule" => {
             Some(
-                "<b>使い方</b>\n\n• プライベートチャット: リンクまたは <code>アーティスト — タイトル</code> を送信してください。\n• インライン: 任意のチャットで <code>@this_bot query</code>。ListenBrainz を接続済みで検索語を空にすると、再生中の曲を提案します。\n• アルバムやプレイリストは進捗表示付きで1曲ずつダウンロードします。<code>/alb &lt;name&gt;</code> でタイトルからアルバムを探せます。\n• 同じリクエストはキャッシュから返されます。\n\n<b>コマンド</b>\n/start — ボットについて\n/help — このヘルプ\n/settings — 言語、音質（kbps または FLAC ロスレス）、検索元、タグ、統計、自動削除\n/alb &lt;name&gt; — アルバムを検索し、バンド/アルバム情報を表示してダウンロード\n/lb [nick|off] — ListenBrainz を接続（空のインライン検索で再生中の曲を提案）\n/import [list] — プレイリストをインポート。引数なしの場合、次のメッセージ（ファイルまたは「アーティスト – タイトル」形式の行）を使用します\n/profile [period] — 再生統計とトップ曲（ListenBrainz またはローカル履歴；/settings で有効化）\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — トップ項目のPNGコラージュ（ListenBrainz またはローカル履歴）\n/genres [5..20] [period] — ダウンロード履歴からジャンルチャート（/settings でアナライザーを有効にしてください）\n/lyrics [アーティスト — タイトル] — 公開ソースから歌詞を取得（引数なし: 最後の曲、または音声に返信）\n/changelog — リリースノートを表示\n/me — 自分のカウンターとお気に入りジャンル\n/queue — 最近のダウンロード状況\n/cancel &lt;id&gt; — 進行中のダウンロードをキャンセル\n/stop — 自分の進行中の操作をすべてキャンセル\n/convert auto|m4a|mp3|flac|opus — 出力形式。曲に返信するとその曲だけを変換\n/normalize on|off — ffmpeg loudnorm による音量正規化\n/playlist &lt;name&gt; — 公開プレイリストを検索\n/fav — 保存済みの⭐曲（曲の下の☆をタップして保存）\n/similar — 私の曲に返信：似た曲を最大10件\n/artist &lt;名前&gt; — アーティストの人気曲\n/cover — 私の曲に返信：フルサイズのアルバムジャケット\n/albums — 保存したアルバム\n/recognize — 音声ファイルに返信：音で特定する\n/groupmode on|off — 管理者: このグループでのボット利用を許可\n/history [period] — 最近の再生履歴\n/dynamics [period] — ジャンルの経年変化チャート\n/digest daily|weekly|off — プライベートチャットへの個人ダイジェスト\n/digest quiet HH-HH|off — UTC の静寂時間\n/digest status — 現在の設定",
+                "<b>使い方</b>\n\n• プライベートチャット: リンクまたは <code>アーティスト — タイトル</code> を送信してください。\n• グループ・スーパーグループ・チャンネル: 自動で動作します — グループではコマンドと音楽リンクが、チャンネルではトラックリンクと /trk が静かに動作します。\n• インライン: 任意のチャットで <code>@this_bot query</code>。ListenBrainz を接続済みで検索語を空にすると、再生中の曲を提案します。\n• アルバムやプレイリストは進捗表示付きで1曲ずつダウンロードします。<code>/alb &lt;name&gt;</code> でタイトルからアルバムを探せます。\n• 同じリクエストはキャッシュから返されます。\n\n<b>コマンド</b>\n/start — ボットについて\n/help — このヘルプ\n/settings — 言語、音質（kbps または FLAC ロスレス）、検索元、タグ、統計、自動削除\n/alb &lt;name&gt; — アルバムを検索し、バンド/アルバム情報を表示してダウンロード\n/lb [nick|off] — ListenBrainz を接続（空のインライン検索で再生中の曲を提案）\n/import [list] — プレイリストをインポート。引数なしの場合、次のメッセージ（ファイルまたは「アーティスト – タイトル」形式の行）を使用します\n/profile [period] — 再生統計とトップ曲（ListenBrainz またはローカル履歴；/settings で有効化）\n/collage &lt;tracks|albums|artists&gt; [3x3..10x10] [period] — トップ項目のPNGコラージュ（ListenBrainz またはローカル履歴）\n/genres [5..20] [period] — ダウンロード履歴からジャンルチャート（/settings でアナライザーを有効にしてください）\n/lyrics [アーティスト — タイトル] — 公開ソースから歌詞を取得（引数なし: 最後の曲、または音声に返信）\n/changelog — リリースノートを表示\n/me — 自分のカウンターとお気に入りジャンル\n/queue — 最近のダウンロード状況\n/cancel &lt;id&gt; — 進行中のダウンロードをキャンセル\n/stop — 自分の進行中の操作をすべてキャンセル\n/convert auto|m4a|mp3|flac|opus — 出力形式。曲に返信するとその曲だけを変換\n/normalize on|off — ffmpeg loudnorm による音量正規化\n/playlist &lt;name&gt; — 公開プレイリストを検索\n/fav — 保存済みの⭐曲（曲の下の☆をタップして保存）\n/similar — 私の曲に返信：似た曲を最大10件\n/artist &lt;名前&gt; — アーティストの人気曲\n/cover — 私の曲に返信：フルサイズのアルバムジャケット\n/albums — 保存したアルバム\n/recognize — 音声ファイルに返信：音で特定する\n/history [period] — 最近の再生履歴\n/dynamics [period] — ジャンルの経年変化チャート\n/digest daily|weekly|off — プライベートチャットへの個人ダイジェスト\n/digest quiet HH-HH|off — UTC の静寂時間\n/digest status — 現在の設定",
             )
         }
         "{base}\n\n<b>Admin</b>\n/stats — counters\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;key or url&gt;\n/broadcast &lt;text&gt; — one-off notice to all known users" => {
@@ -104,11 +104,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Usage: <code>/normalize on|off</code> (ffmpeg loudnorm, opt-in)." => {
             Some("使い方: <code>/normalize on|off</code> (ffmpeg loudnorm、任意設定)。")
         }
-        "Admin only. Usage: <code>/groupmode on|off</code>" => {
-            Some("管理者のみ。使い方: <code>/groupmode on|off</code>")
-        }
-        "✅ Group mode enabled." => Some("✅ グループモードを有効にしました。"),
-        "🛑 Group mode disabled." => Some("🛑 グループモードを無効にしました。"),
         "🔎 Searching public playlists…" => Some("🔎 公開プレイリストを検索中…"),
         "Playlists" => Some("プレイリスト"),
         "😕 No public playlists found." => Some("😕 公開プレイリストが見つかりませんでした。"),
@@ -211,11 +206,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "⛔ Admins only." => Some("⛔ 管理者のみです。"),
         "⏳ Too many requests. Limit: {per_minute} per minute." => {
             Some("⏳ リクエストが多すぎます。上限: 1分あたり {per_minute} 件。")
-        }
-        "ℹ️ Bot is disabled in this group. An admin can enable it with /groupmode on, or message me in a private chat." => {
-            Some(
-                "ℹ️ このグループではボットが無効になっています。管理者が /groupmode on で有効にするか、プライベートチャットで話しかけてください。",
-            )
         }
         "🔒 This track is private or requires signing in, so I cannot download it." => {
             Some("🔒 この曲は非公開かログインが必要なため、ダウンロードできません。")
@@ -493,13 +483,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
                 "🛑 フィード <b>{title}</b> が応答しなくなったため無効化されました。/pod del で削除してください。",
             )
         }
-        "👋 Hi! Bot is disabled by default in groups. An admin can enable it with:\n/groupmode on\n\nOnce enabled, commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) will work here." => {
+        "👋 Hi! I'm ready to work in this group right away.
+
+Commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp) work here automatically." => {
             Some(
-                "👋 こんにちは！グループではボットは既定で無効になっています。管理者は次のコマンドで有効にできます：\n/groupmode on\n\n有効にすると、コマンド（/trk、/alb など）と音楽リンクの自動検出（Spotify、YouTube、Deezer、SoundCloud、Apple Music、Bandcamp）がここで使えるようになります。",
+                "👋 こんにちは！このグループですぐに利用できます。
+
+コマンド（/trk、/alb など）と音楽リンクの自動検出（Spotify、YouTube、Deezer、SoundCloud、Apple Music、Bandcamp）が自動的に動作します。",
             )
-        }
-        "ℹ️ /groupmode only works in groups." => {
-            Some("ℹ️ /groupmode はグループでのみ使用できます。")
         }
         "\n/recs — personalized picks\n/pod &lt;RSS URL&gt; | list | del &lt;n&gt; — podcast feeds in this chat" => {
             Some(

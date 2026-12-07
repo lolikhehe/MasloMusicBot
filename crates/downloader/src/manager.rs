@@ -965,6 +965,7 @@ impl DownloadManager {
         // for, so it gets only its own attempt; known tracks roll on to
         // YouTube and SoundCloud search until one serves the audio.
         let candidates = fallback_candidates(&request);
+        let expected_duration = request.meta.as_ref().and_then(|meta| meta.duration_secs);
         let mut downloaded: Option<providers::ytdlp::DownloadedAudio> = None;
         let mut last_error: Option<DownloadError> = None;
         for (attempt, target) in candidates.iter().enumerate() {
@@ -983,12 +984,92 @@ impl DownloadManager {
             )
             .await
             {
-                Ok(value) => {
+                Ok(mut value) => {
+                    if let DownloadTarget::Search(query) = target
+                        && is_duration_mismatch(expected_duration, value.meta.duration_secs)
+                        && let Some(cand) = self
+                            .resolve_duration_aware_candidate(query, expected_duration)
+                            .await
+                        && cand.meta.duration_secs.is_some_and(|dur| {
+                            expected_duration.is_some_and(|exp| {
+                                dur.abs_diff(exp)
+                                    < value
+                                        .meta
+                                        .duration_secs
+                                        .map_or(u32::MAX, |a| a.abs_diff(exp))
+                            })
+                        })
+                    {
+                        warn!(
+                            key = %request.key,
+                            expected = ?expected_duration,
+                            actual = ?value.meta.duration_secs,
+                            candidate = %cand.source_url,
+                            "search result duration mismatch; retrying closer candidate"
+                        );
+                        clear_dir(dir.path()).await;
+                        if let Ok(better) = download_attempt(
+                            &self.ytdlp,
+                            &DownloadTarget::Url(cand.source_url),
+                            dir.path(),
+                            quality,
+                            self.config.max_duration_secs,
+                            self.config.max_file_bytes(),
+                        )
+                        .await
+                        {
+                            value = better;
+                        }
+                    }
                     downloaded = Some(value);
                     break;
                 }
+                Err(error)
+                    if matches!(target, DownloadTarget::Search(_))
+                        && matches!(
+                            error,
+                            DownloadError::TooLong { .. } | DownloadError::TooLarge { .. }
+                        ) =>
+                {
+                    let DownloadTarget::Search(query) = target else {
+                        unreachable!();
+                    };
+                    warn!(key = %request.key, %error, "search result exceeded limit; searching shorter candidate");
+                    if let Some(cand) = self
+                        .resolve_duration_aware_candidate(query, expected_duration)
+                        .await
+                    {
+                        clear_dir(dir.path()).await;
+                        match download_attempt(
+                            &self.ytdlp,
+                            &DownloadTarget::Url(cand.source_url),
+                            dir.path(),
+                            quality,
+                            self.config.max_duration_secs,
+                            self.config.max_file_bytes(),
+                        )
+                        .await
+                        {
+                            Ok(value) => {
+                                downloaded = Some(value);
+                                break;
+                            }
+                            Err(retry_err) if fallback_triggers(&retry_err) => {
+                                last_error = Some(retry_err);
+                            }
+                            Err(retry_err) => return Err(retry_err),
+                        }
+                    } else {
+                        last_error = Some(error);
+                    }
+                }
                 Err(error) if fallback_triggers(&error) => {
-                    last_error = Some(error);
+                    if !matches!(
+                        last_error,
+                        Some(DownloadError::TooLong { .. } | DownloadError::TooLarge { .. })
+                    ) {
+                        last_error = Some(error);
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -1056,6 +1137,30 @@ impl DownloadManager {
             _dir: dir,
             _inflight_guard: None,
         })
+    }
+
+    async fn resolve_duration_aware_candidate(
+        &self,
+        query: &str,
+        expected_duration: Option<u32>,
+    ) -> Option<SearchResult> {
+        let max_secs = self.config.max_duration_secs;
+        if let Ok(results) = self.ytdlp.search(query, 8).await
+            && let Some(best) =
+                pick_best_search_candidate(&results, query, expected_duration, max_secs)
+        {
+            return Some(best.clone());
+        }
+        if !query.to_lowercase().contains("audio") {
+            let audio_query = format!("{query} audio");
+            if let Ok(results) = self.ytdlp.search(&audio_query, 5).await
+                && let Some(best) =
+                    pick_best_search_candidate(&results, &audio_query, expected_duration, max_secs)
+            {
+                return Some(best.clone());
+            }
+        }
+        None
     }
 
     /// Download the given tracks and pack them into a temp ZIP file on disk.
@@ -1300,6 +1405,115 @@ async fn download_attempt(
         }
         Err(error) => Err(error),
     }
+}
+
+fn is_duration_mismatch(expected_secs: Option<u32>, actual_secs: Option<u32>) -> bool {
+    let (Some(expected), Some(actual)) = (expected_secs, actual_secs) else {
+        return false;
+    };
+    if expected == 0 {
+        return false;
+    }
+    let diff = actual.abs_diff(expected);
+    let tolerance = (expected / 4).max(30);
+    diff > tolerance
+}
+
+fn pick_best_search_candidate<'a>(
+    candidates: &'a [SearchResult],
+    query: &str,
+    expected_duration: Option<u32>,
+    max_duration_secs: u64,
+) -> Option<&'a SearchResult> {
+    let query_lower = query.to_lowercase();
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, cand)| {
+            cand.meta
+                .duration_secs
+                .is_none_or(|d| d > 0 && u64::from(d) <= max_duration_secs)
+        })
+        .max_by_key(|(idx, cand)| {
+            score_search_candidate(cand, &query_lower, expected_duration, *idx)
+        })
+        .map(|(_, cand)| cand)
+}
+
+fn score_search_candidate(
+    cand: &SearchResult,
+    query_lower: &str,
+    expected_duration: Option<u32>,
+    rank: usize,
+) -> i64 {
+    let mut score: i64 = 0;
+    if let Some(dur) = cand.meta.duration_secs {
+        score += 1_000;
+        if let Some(exp) = expected_duration
+            && exp > 0
+        {
+            let diff = i64::from(dur.abs_diff(exp));
+            score -= diff * 10;
+            if !is_duration_mismatch(Some(exp), Some(dur)) {
+                score += 500;
+            }
+        }
+    }
+
+    let title_lower = cand.meta.title.to_lowercase();
+    let performer_lower = cand
+        .meta
+        .performer
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+
+    for marker in [
+        "full album",
+        "full ep",
+        "compilation",
+        "1 hour",
+        "hours",
+        "playlist",
+        "megamix",
+        "album stream",
+    ] {
+        if title_lower.contains(marker) && !query_lower.contains(marker) {
+            score -= 2_000;
+        }
+    }
+    if (title_lower.contains(" mix")
+        || title_lower.contains("(mix")
+        || title_lower.contains("[mix"))
+        && !query_lower.contains("mix")
+    {
+        score -= 500;
+    }
+    for marker in [
+        "live",
+        "cover",
+        "slowed",
+        "sped up",
+        "nightcore",
+        "karaoke",
+        "instrumental",
+        "8d audio",
+    ] {
+        if title_lower.contains(marker) && !query_lower.contains(marker) {
+            score -= 400;
+        }
+    }
+
+    if performer_lower.ends_with(" - topic") || performer_lower.contains("topic") {
+        score += 300;
+    }
+    if title_lower.contains("official audio") || title_lower.contains("provided to youtube") {
+        score += 200;
+    } else if title_lower.contains("audio") && !query_lower.contains("audio") {
+        score += 100;
+    }
+
+    score - (rank as i64) * 5
 }
 
 /// Remove leftover files from a failed attempt so the next candidate starts
@@ -1592,5 +1806,61 @@ mod tests {
         assert!((secs - 4.8).abs() < 1e-9, "got {secs}");
         // Tiny file at huge speed still reports at least one second.
         assert_eq!(download_secs_for(1, 8, 1e12), 1.0);
+    }
+
+    fn candidate(
+        id: &str,
+        title: &str,
+        performer: Option<&str>,
+        duration: Option<u32>,
+    ) -> SearchResult {
+        let url = format!("https://www.youtube.com/watch?v={id}");
+        SearchResult {
+            key: TrackKey::new(format!("youtube:{id}")),
+            provider: Provider::YouTube,
+            source_url: url.clone(),
+            meta: TrackMeta {
+                title: title.into(),
+                performer: performer.map(str::to_owned),
+                duration_secs: duration,
+                ..Default::default()
+            },
+            target: DownloadTarget::Url(url),
+        }
+    }
+
+    #[test]
+    fn duration_mismatch_flags_significant_deviation() {
+        assert!(!is_duration_mismatch(None, Some(300)));
+        assert!(!is_duration_mismatch(Some(240), None));
+        assert!(!is_duration_mismatch(Some(240), Some(260)));
+        assert!(is_duration_mismatch(Some(240), Some(2484)));
+        assert!(is_duration_mismatch(Some(60), Some(100)));
+        assert!(is_duration_mismatch(Some(300), Some(60)));
+    }
+
+    #[test]
+    fn pick_best_candidate_skips_full_album_and_matches_duration() {
+        let candidates = vec![
+            candidate(
+                "full",
+                "Eluveitie - Ànv (Full Album)",
+                Some("Nuclear Blast"),
+                Some(2484),
+            ),
+            candidate("live", "Eluveitie - Ànv (Live)", Some("FanCam"), Some(275)),
+            candidate("topic", "Ànv", Some("Eluveitie - Topic"), Some(262)),
+        ];
+        let best = pick_best_search_candidate(&candidates, "Eluveitie Ànv", Some(260), 1200)
+            .expect("candidate");
+        assert_eq!(best.key.as_str(), "youtube:topic");
+    }
+
+    #[test]
+    fn pick_best_candidate_returns_none_when_all_exceed_limit() {
+        let candidates = vec![candidate("long1", "Full Album", None, Some(2484))];
+        assert!(
+            pick_best_search_candidate(&candidates, "Eluveitie Ànv", Some(260), 1200).is_none()
+        );
     }
 }

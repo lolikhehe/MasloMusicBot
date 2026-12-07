@@ -4,7 +4,8 @@ use crate::bot::commands::{self, Command};
 use crate::bot::send;
 use crate::state::AppState;
 use common::domain::{
-    Lang, SearchPage, SearchResult, TrackKey, TrackMeta, TrackRequest, clean_genres,
+    Lang, Provider, SearchPage, SearchResult, TrackKey, TrackMeta, TrackRequest, UserRecord,
+    clean_genres,
 };
 use common::error::{AppError, DownloadError, HandlerResult};
 use common::i18n;
@@ -68,21 +69,20 @@ pub enum Delivery {
 /// Extract the first hidden link attached to a message via a text_link entity.
 /// Visible URLs are found by the `url` crate inside `parse_input`.
 fn entity_url(msg: &Message) -> Option<String> {
-    let entities = msg.entities()?;
+    let entities = msg.entities().or_else(|| msg.caption_entities())?;
     entities.iter().find_map(|entity| match &entity.kind {
         MessageEntityKind::TextLink { url } => Some(url.to_string()),
         _ => None,
     })
 }
 
-/// Send the group-welcome message when the bot is newly added to a group
-/// where group mode is still disabled.
+/// Send the group-welcome message when the bot is newly added to a group or supergroup.
 pub async fn handle_my_chat_member(
     state: AppState,
     bot: Bot,
     member: teloxide::types::ChatMemberUpdated,
 ) -> HandlerResult {
-    if member.chat.is_private() {
+    if member.chat.is_private() || member.chat.is_channel() {
         return Ok(());
     }
     let was_member = !matches!(
@@ -97,9 +97,6 @@ pub async fn handle_my_chat_member(
     if was_member || !is_member {
         return Ok(());
     }
-    if state.chat_allowed(member.chat.id.0).await? {
-        return Ok(());
-    }
     let lang = Lang::from_telegram_hint(
         member.from.language_code.as_deref(),
         state.config.default_lang,
@@ -109,6 +106,73 @@ pub async fn handle_my_chat_member(
         warn!(%error, chat_id = member.chat.id.0, "could not send group welcome");
     }
     Ok(())
+}
+
+/// Silently handle music track links and `/trk` commands posted inside a channel.
+pub async fn handle_channel_post(state: AppState, bot: Bot, msg: Message) -> HandlerResult {
+    let mut request_metrics = RequestMetrics::new();
+    if !msg.chat.is_channel() {
+        return Ok(());
+    }
+    let text = msg.text().or_else(|| msg.caption());
+    let Some(input) = entity_url(&msg).or_else(|| text.map(str::to_owned)) else {
+        return Ok(());
+    };
+    let chat_id = msg.chat.id.0;
+
+    let request = if let Some(raw_text) = text
+        && raw_text.trim_start().starts_with('/')
+    {
+        let Some(Command::TrackSearch(Some(arg))) =
+            commands::parse_command(raw_text, &state.bot_username)
+        else {
+            return Ok(());
+        };
+        request_metrics.count();
+        match parse_input(&arg) {
+            ParsedInput::Track(request) => request,
+            ParsedInput::Search(query) if !query.trim().is_empty() => {
+                if !state.limiter.allow(chat_id).await? {
+                    return Ok(());
+                }
+                match state.manager.search(&query, 1, Provider::YouTube).await {
+                    Ok(mut results) => {
+                        let Some(first) = results.drain(..).next() else {
+                            return Ok(());
+                        };
+                        first.into_request()
+                    }
+                    Err(error) => {
+                        warn!(%error, chat_id, "channel /trk search failed");
+                        return Ok(());
+                    }
+                }
+            }
+            _ => return Ok(()),
+        }
+    } else {
+        let ParsedInput::Track(request) = parse_input(&input) else {
+            return Ok(());
+        };
+        request_metrics.count();
+        if !state.limiter.allow(chat_id).await? {
+            return Ok(());
+        }
+        request
+    };
+
+    let channel_user = UserRecord::default_for(state.config.default_lang);
+    info!(chat_id, "handling channel music post");
+    handle_track_with_mode(
+        &state,
+        &bot,
+        msg.chat.id,
+        chat_id,
+        &channel_user,
+        request,
+        true,
+    )
+    .await
 }
 
 pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerResult {
@@ -149,18 +213,6 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
         if !msg.chat.is_private() && matches!(command, Command::Unknown(_)) {
             return Ok(());
         }
-        // An admin must be able to enable the group before it is allowed.
-        let groupmode = matches!(command, Command::GroupMode(_));
-        if !msg.chat.is_private() && !groupmode && !state.chat_allowed(msg.chat.id.0).await? {
-            let lang = common::domain::Lang::from_telegram_hint(
-                msg.from
-                    .as_ref()
-                    .and_then(|user| user.language_code.as_deref()),
-                state.config.default_lang,
-            );
-            send::send_html(&bot, msg.chat.id, i18n::private_only(lang)).await?;
-            return Ok(());
-        }
         return match command {
             Command::Unknown(_) => {
                 commands::handle_command(&state, &bot, &msg, Command::Help).await
@@ -173,18 +225,14 @@ pub async fn handle_message(state: AppState, bot: Bot, msg: Message) -> HandlerR
 
     // In groups/supergroups (including channel-linked discussion chats where
     // the bot receives every message), stay completely silent on casual chat
-    // text, non-music links, and disabled groups. When `/groupmode on` is
-    // enabled, auto-handle recognized music links (Spotify, YouTube, Deezer,
-    // SoundCloud, Apple Music, Bandcamp) without requiring a slash command.
+    // text and non-music links, while automatically handling recognized music
+    // links (Spotify, YouTube, Deezer, SoundCloud, Apple Music, Bandcamp).
     if !msg.chat.is_private() {
         if msg.is_automatic_forward() {
             return Ok(());
         }
         let parsed = parse_input(&input);
         if !matches!(parsed, ParsedInput::Track(_) | ParsedInput::Album(_)) {
-            return Ok(());
-        }
-        if !state.chat_allowed(msg.chat.id.0).await? {
             return Ok(());
         }
         let Some(from) = msg.from.as_ref() else {
@@ -301,8 +349,20 @@ async fn handle_track(
     bot: &Bot,
     chat: ChatId,
     user_id: i64,
-    user: &common::domain::UserRecord,
+    user: &UserRecord,
     request: TrackRequest,
+) -> HandlerResult {
+    handle_track_with_mode(state, bot, chat, user_id, user, request, false).await
+}
+
+async fn handle_track_with_mode(
+    state: &AppState,
+    bot: &Bot,
+    chat: ChatId,
+    user_id: i64,
+    user: &UserRecord,
+    request: TrackRequest,
+    silent: bool,
 ) -> HandlerResult {
     let lang = user.lang;
     if try_cache_send(state, bot, chat, &request.key, user_id, user).await? {
@@ -322,19 +382,24 @@ async fn handle_track(
                 "key": key,
                 "chat_id": chat.0,
                 "request": &request,
+                "silent": silent,
             }),
         )
         .await
     {
         Ok(true) => {}
         Ok(false) => {
-            send::send_html(bot, chat, i18n::job_already_running(lang)).await?;
+            if !silent {
+                send::send_html(bot, chat, i18n::job_already_running(lang)).await?;
+            }
             return Ok(());
         }
         Err(error) => {
             let boxed: BoxError = Box::new(error);
             warn!(%boxed, "could not enqueue track job");
-            send::send_html(bot, chat, error_text(lang, &boxed)).await?;
+            if !silent {
+                send::send_html(bot, chat, error_text(lang, &boxed)).await?;
+            }
         }
     }
     Ok(())
@@ -623,6 +688,9 @@ pub fn fav_markup_from_added(key: &str, added: bool) -> Option<InlineKeyboardMar
 /// The ⭐/☆ toggle row under a delivered track. Symbol-only so the hot
 /// delivery path needs no language lookup; the toggle toast is localized.
 pub async fn fav_markup_for(db: &Db, user_id: i64, key: &str) -> Option<InlineKeyboardMarkup> {
+    if user_id <= 0 {
+        return None;
+    }
     // Telegram caps callback_data at 64 bytes; a longer `fav:` key makes the
     // ENTIRE audio send fail with BUTTON_DATA_INVALID.
     if format!("fav:{key}").len() > 64 {
@@ -1416,9 +1484,11 @@ pub async fn try_cache_send(
     match send::send_cached(bot, chat, &cached, caption.clone(), fav_markup.clone()).await {
         Ok(message_id) => {
             state.maybe_track_deletion(user_id, chat, message_id, user.auto_delete_hours);
-            state
-                .remember_track(user_id, &caption_meta, key, cached.provider)
-                .await;
+            if user_id > 0 {
+                state
+                    .remember_track(user_id, &caption_meta, key, cached.provider)
+                    .await;
+            }
             // The audio is already with Telegram. All remaining bookkeeping is
             // best-effort metadata: do NOT add two Postgres round trips to the
             // cache-hit (S1) path. One detached task handles touch, enrichment,
@@ -1471,27 +1541,29 @@ pub async fn try_cache_send(
                         }
                     }
                 }
-                let genres = record_meta.genres.clone();
-                if let Err(error) = record_state
-                    .db
-                    .record_listen(
-                        user_id,
-                        &record_key,
-                        &record_meta.title,
-                        record_meta.performer.as_deref(),
-                        &genres,
-                    )
-                    .await
-                {
-                    warn!(%error, key = %record_key, "could not record listen for cache hit");
-                }
-                if genre_analysis
-                    && let Err(error) = record_state
+                if user_id > 0 {
+                    let genres = record_meta.genres.clone();
+                    if let Err(error) = record_state
                         .db
-                        .record_genres(user_id, &record_key, &genres)
+                        .record_listen(
+                            user_id,
+                            &record_key,
+                            &record_meta.title,
+                            record_meta.performer.as_deref(),
+                            &genres,
+                        )
                         .await
-                {
-                    warn!(%error, key = %record_key, "could not record genres for cache hit");
+                    {
+                        warn!(%error, key = %record_key, "could not record listen for cache hit");
+                    }
+                    if genre_analysis
+                        && let Err(error) = record_state
+                            .db
+                            .record_genres(user_id, &record_key, &genres)
+                            .await
+                    {
+                        warn!(%error, key = %record_key, "could not record genres for cache hit");
+                    }
                 }
             });
             Ok(true)
@@ -1636,37 +1708,39 @@ pub async fn deliver_track_inner(
             warn!(%error, key = %request.key, "could not cache uploaded track");
         }
     }
-    state
-        .remember_track(user_id, &prepared.meta, &request.key, request.provider)
-        .await;
-    // Same reasoning as the cache-hit path: the upload already succeeded, so
-    // history and genre bookkeeping must not delay the handler's response.
-    let record_state = state.clone();
-    let record_key = request.key.to_string();
-    let record_meta = prepared.meta.clone();
-    tokio::spawn(async move {
-        if let Err(error) = record_state
-            .db
-            .record_listen(
-                user_id,
-                &record_key,
-                &record_meta.title,
-                record_meta.performer.as_deref(),
-                &record_meta.genres,
-            )
-            .await
-        {
-            warn!(%error, key = %record_key, "could not record listen for upload");
-        }
-        if genre_analysis
-            && let Err(error) = record_state
+    if user_id > 0 {
+        state
+            .remember_track(user_id, &prepared.meta, &request.key, request.provider)
+            .await;
+        // Same reasoning as the cache-hit path: the upload already succeeded, so
+        // history and genre bookkeeping must not delay the handler's response.
+        let record_state = state.clone();
+        let record_key = request.key.to_string();
+        let record_meta = prepared.meta.clone();
+        tokio::spawn(async move {
+            if let Err(error) = record_state
                 .db
-                .record_genres(user_id, &record_key, &record_meta.genres)
+                .record_listen(
+                    user_id,
+                    &record_key,
+                    &record_meta.title,
+                    record_meta.performer.as_deref(),
+                    &record_meta.genres,
+                )
                 .await
-        {
-            warn!(%error, key = %record_key, "could not record genres for upload");
-        }
-    });
+            {
+                warn!(%error, key = %record_key, "could not record listen for upload");
+            }
+            if genre_analysis
+                && let Err(error) = record_state
+                    .db
+                    .record_genres(user_id, &record_key, &record_meta.genres)
+                    .await
+            {
+                warn!(%error, key = %record_key, "could not record genres for upload");
+            }
+        });
+    }
     Ok(Delivery::Uploaded)
 }
 

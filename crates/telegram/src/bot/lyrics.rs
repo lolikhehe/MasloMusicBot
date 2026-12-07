@@ -196,9 +196,6 @@ pub async fn handle_lrc_callback(
     let Some(message) = query.regular_message() else {
         return Ok(());
     };
-    if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
-        return Ok(());
-    }
     let Some(saved) = state
         .get_selection::<LyricsSelection>(id, crate::state::selection::LYRICS)
         .await?
@@ -244,10 +241,6 @@ pub async fn handle_alt_source_callback(
         let _ = bot.answer_callback_query(query.id.clone()).await;
         return Ok(());
     };
-    if !message.chat.is_private() && !state.chat_allowed(message.chat.id.0).await? {
-        let _ = bot.answer_callback_query(query.id.clone()).await;
-        return Ok(());
-    }
     let Some(saved) = state
         .get_selection::<LyricsSelection>(id, crate::state::selection::LYRICS)
         .await?

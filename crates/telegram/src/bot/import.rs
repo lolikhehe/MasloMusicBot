@@ -363,7 +363,11 @@ pub async fn handle_document(
     let Some(from) = msg.from.as_ref() else {
         return Ok(());
     };
-    if !msg.chat.is_private() && !state.chat_allowed(msg.chat.id.0).await? {
+    if !msg.chat.is_private()
+        && !msg
+            .caption()
+            .is_some_and(|c| c.trim_start().to_ascii_lowercase().starts_with("/import"))
+    {
         return Ok(());
     }
     let user_id = from.id.0 as i64;
