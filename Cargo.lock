@@ -3613,11 +3613,13 @@ name = "telegram"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "audio",
  "axum",
  "collage",
  "common",
  "downloader",
  "html-escape",
+ "image",
  "metrics",
  "moka",
  "providers",
@@ -3627,6 +3629,7 @@ dependencies = [
  "sqlx",
  "storage",
  "teloxide",
+ "tempfile",
  "tokio",
  "tracing",
  "url",

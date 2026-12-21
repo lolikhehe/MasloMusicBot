@@ -51,7 +51,7 @@ not be editable into messages.
 | `/changelog` | everyone | Show the current release notes |
 | `/me` | everyone | Your own counters: tracks, listens, genres, audio time |
 | `/stats` | admins | Tracks cached, users seen, uptime |
-| `/selftest` | admins | Live check from the bot's server: Telegram, Postgres + worker queue, worker, ytdlprs (version, YouTube/SoundCloud/Deezer search, YouTube extraction), iTunes, Spotify, MusicBrainz, ListenBrainz, LRCLIB, lyrics.ovh, a Deezer preview download for throughput, ffmpeg/fpcalc and the temp dir. One ✓/✗ line per check with time and details (10–20 s) |
+| `/selftest` | admins | Live check from the bot's server: bot reply time, Telegram, Postgres + worker queue, worker heartbeat (via Postgres), ytdlprs (version, YouTube/SoundCloud/Deezer search, YouTube extraction), iTunes, Spotify, MusicBrainz, ListenBrainz, LRCLIB, lyrics.ovh, a Deezer preview download for throughput, ffmpeg/fpcalc and the temp dir, plus the bot's own speed: handler/inline p50/p95 since start, cache hit rate, process memory, worker download/upload p50/p95, cache lookup and Rust engine timings (link parser, cover resize, 3×3 collage, EBU R128 loudness). One ✓/✗ line per check with time and details (10–20 s) |
 | `/broadcast <text>` | admins | One-off notice to every known user |
 | `/queue` | everyone | Last 10 download jobs and their status |
 | `/cancel <id>` | everyone | Ask to cancel a queued/running download |
