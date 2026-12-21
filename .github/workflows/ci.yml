@@ -87,6 +87,11 @@ jobs:
           cache-to: type=gha,mode=max,scope=mock-api
 
       - name: validate compose files
+        env:
+          # docker-compose.yml requires a .env file and POSTGRES_PASSWORD;
+          # CI has neither, so supply throwaway values for validation only.
+          POSTGRES_PASSWORD: ci-only
         run: |
+          touch .env
           docker compose config --quiet
           docker compose -f load/docker-compose.load.yml config --quiet

@@ -513,6 +513,10 @@ Befehle (wie /trk, /alb) und automatische Musiklinks (Spotify, YouTube, Deezer, 
         "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => {
             Some("Verwendung: /trk &lt;Trackname oder Link&gt;\nBeispiel: /trk Candlemass Solitude")
         }
+        "∴ Checking connection and speed… (10-20 s)" => Some("∴ Prüfe Verbindung und Geschwindigkeit… (10-20 s)"),
+        "∴ <b>Self-test</b> · requests from the bot's server" => Some("∴ <b>Selbsttest</b> · Anfragen vom Server des Bots"),
+        "\n/selftest — check connections and speed from the bot's server" => Some("\n/selftest — Verbindungen und Geschwindigkeit vom Bot-Server prüfen"),
+        "⏳ A self-test is already running. Try again in a minute." => Some("⏳ Ein Selbsttest läuft bereits. Versuche es in einer Minute erneut."),
         _ => None,
     }
 }

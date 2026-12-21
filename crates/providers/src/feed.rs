@@ -323,17 +323,13 @@ pub fn url_is_public(u: &str) -> bool {
         "gateway",
         "host.docker.internal",
     ];
-    if host.is_empty()
+    !(host.is_empty()
         || !host.contains('.')
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
-        || BLOCKED_HOSTS.contains(&host)
-    {
-        return false;
-    }
-    true
+        || BLOCKED_HOSTS.contains(&host))
 }
 
 /// Resolve `raw` via DNS and verify none of its addresses are private/internal.

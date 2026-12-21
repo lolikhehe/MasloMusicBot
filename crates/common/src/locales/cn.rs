@@ -463,6 +463,10 @@ Commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, 
         "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => {
             Some("用法：/trk &lt;歌名或链接&gt;\n示例：/trk Candlemass Solitude")
         }
+        "∴ Checking connection and speed… (10-20 s)" => Some("∴ 正在检查连接和速度…（10-20 秒）"),
+        "∴ <b>Self-test</b> · requests from the bot's server" => Some("∴ <b>自检</b> · 来自机器人服务器的请求"),
+        "\n/selftest — check connections and speed from the bot's server" => Some("\n/selftest — 从机器人服务器检查连接和速度"),
+        "⏳ A self-test is already running. Try again in a minute." => Some("⏳ 自检已在运行。请一分钟后再试。"),
         _ => None,
     }
 }

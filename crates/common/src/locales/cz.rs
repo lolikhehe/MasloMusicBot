@@ -505,6 +505,10 @@ Příkazy (např. /trk, /alb) a automatické rozpoznávání hudebních odkazů 
         "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => Some(
             "Použití: /trk &lt;název skladby nebo odkaz&gt;\nPříklad: /trk Candlemass Solitude",
         ),
+        "∴ Checking connection and speed… (10-20 s)" => Some("∴ Kontroluji připojení a rychlost… (10-20 s)"),
+        "∴ <b>Self-test</b> · requests from the bot's server" => Some("∴ <b>Autotest</b> · požadavky ze serveru bota"),
+        "\n/selftest — check connections and speed from the bot's server" => Some("\n/selftest — zkontrolovat připojení a rychlost ze serveru bota"),
+        "⏳ A self-test is already running. Try again in a minute." => Some("⏳ Autotest už běží. Zkuste to znovu za minutu."),
         _ => None,
     }
 }

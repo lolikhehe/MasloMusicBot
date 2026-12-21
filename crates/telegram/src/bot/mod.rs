@@ -11,6 +11,7 @@ pub mod inline;
 pub mod lyrics;
 pub mod podcast;
 pub mod recognize;
+pub mod selftest;
 pub mod send;
 pub mod stats;
 

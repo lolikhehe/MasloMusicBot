@@ -513,6 +513,10 @@ Les commandes (comme /trk, /alb) et la détection automatique des liens musicaux
         "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => {
             Some("Utilisation : /trk &lt;titre ou lien&gt;\nExemple : /trk Candlemass Solitude")
         }
+        "∴ Checking connection and speed… (10-20 s)" => Some("∴ Vérification de la connexion et de la vitesse… (10-20 s)"),
+        "∴ <b>Self-test</b> · requests from the bot's server" => Some("∴ <b>Autotest</b> · requêtes depuis le serveur du bot"),
+        "\n/selftest — check connections and speed from the bot's server" => Some("\n/selftest — vérifier les connexions et la vitesse depuis le serveur du bot"),
+        "⏳ A self-test is already running. Try again in a minute." => Some("⏳ Un autotest est déjà en cours. Réessayez dans une minute."),
         _ => None,
     }
 }
