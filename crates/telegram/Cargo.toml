@@ -8,11 +8,13 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+audio.workspace = true
 axum.workspace = true
 collage.workspace = true
 common.workspace = true
 downloader.workspace = true
 html-escape.workspace = true
+image.workspace = true
 metrics.workspace = true
 moka.workspace = true
 providers.workspace = true
@@ -28,3 +30,4 @@ url.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true
+tempfile.workspace = true

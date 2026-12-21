@@ -2,7 +2,7 @@
 //! bot's own server. Every dependency the bot talks to gets one line with a
 //! ✓/✗ mark, the total time in bold and a few details, mirroring what a user
 //! request would hit: Telegram, Postgres + the worker queue, the worker
-//! process, ytdlprs (version, searches, YouTube extraction), the public
+//! process (Postgres heartbeat), ytdlprs (version, searches, YouTube extraction), the public
 //! catalogs (Deezer, iTunes, Spotify oEmbed, MusicBrainz, ListenBrainz), the
 //! lyrics sources, a real audio-preview download for throughput, the local
 //! ffmpeg/fpcalc binaries and the temp directory.
@@ -28,9 +28,15 @@ use teloxide::types::{Message, ParseMode};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Ceiling for local subprocess probes (`--version`).
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Worker health endpoint inside the compose network; override with
-/// `WORKER_HEALTH_URL` (`off` skips the probe).
-const DEFAULT_WORKER_HEALTH_URL: &str = "http://worker:9091/healthz";
+/// `meta` row the worker refreshes every [`WORKER_HEARTBEAT_EVERY`]. The bot
+/// and the worker share only Postgres on every platform (docker compose,
+/// Northflank, …), so the heartbeat works without knowing the worker's
+/// hostname or port. `WORKER_HEALTH_URL` adds an HTTP `/healthz` probe on top.
+pub const WORKER_HEARTBEAT_KEY: &str = "worker_heartbeat";
+/// How often the worker writes its heartbeat.
+pub const WORKER_HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
+/// A heartbeat older than this means no worker is draining the queue.
+const WORKER_HEARTBEAT_STALE_SECS: i64 = 90;
 /// A well-known track every catalog and lyrics source has.
 const PROBE_ARTIST: &str = "Metallica";
 const PROBE_TITLE: &str = "Nothing Else Matters";
@@ -98,9 +104,27 @@ pub async fn handle(state: &AppState, bot: &Bot, msg: &Message, lang: Lang) -> H
     }
     let _guard = RunGuard;
 
-    send(bot, msg, i18n::selftest_running(lang).to_owned()).await?;
+    let update_age = (common::time::unix_now() - msg.date.timestamp()).max(0);
     let started = Instant::now();
-    let lines = run_checks(state, bot).await;
+    send(bot, msg, i18n::selftest_running(lang).to_owned()).await?;
+    // Telegram dates are whole seconds; an hour-old update is a replay, not
+    // a delivery delay worth reporting.
+    let delivery = if update_age <= 3_600 {
+        format!(
+            " · update reached the bot {} after it was sent",
+            human_age(update_age)
+        )
+    } else {
+        String::new()
+    };
+    let reply = CheckLine {
+        ok: true,
+        name: "Bot: reply",
+        elapsed: started.elapsed(),
+        detail: format!("sendMessage round trip{delivery}"),
+    };
+    let mut lines = vec![reply];
+    lines.extend(run_checks(state, bot).await);
     let report = render_report(lang, &lines, started.elapsed());
     send(bot, msg, report).await?;
     Ok(())
@@ -127,8 +151,7 @@ pub async fn run_checks(state: &AppState, bot: &Bot) -> Vec<CheckLine> {
     let worker_url = std::env::var("WORKER_HEALTH_URL")
         .ok()
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_WORKER_HEALTH_URL.to_owned());
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("off"));
     let query = format!("{PROBE_ARTIST} {PROBE_TITLE}");
 
     let (
@@ -149,10 +172,16 @@ pub async fn run_checks(state: &AppState, bot: &Bot) -> Vec<CheckLine> {
         lyrics_ovh,
         tools,
         tmp,
+        bot_metrics,
+        process,
+        worker_stats,
+        cache_lookup,
+        cpu_engines,
+        loudness,
     ) = tokio::join!(
         timed("Telegram", check_telegram(state, bot)),
         timed("Postgres + queue", check_postgres(state)),
-        timed("Worker", check_worker(&http, &worker_url)),
+        timed("Worker", check_worker(state, &http, worker_url.as_deref())),
         timed("ytdlprs", check_ytdlprs(state)),
         timed(
             "YouTube: search",
@@ -176,7 +205,14 @@ pub async fn run_checks(state: &AppState, bot: &Bot) -> Vec<CheckLine> {
         timed("Lyrics: lyrics.ovh", check_lyrics_ovh(state, &http)),
         timed("ffmpeg + fpcalc", check_tools(state)),
         timed("Temp dir", check_tmp(state)),
+        check_bot_metrics(state, &http),
+        timed("Bot process", check_process(state)),
+        check_worker_stats(state),
+        timed("Cache lookup", check_cache_lookup(state)),
+        bench_cpu_engines(state),
+        bench_loudness(state),
     );
+    let [url_parser, cover_resize, collage_render] = cpu_engines;
     vec![
         telegram,
         postgres,
@@ -195,6 +231,14 @@ pub async fn run_checks(state: &AppState, bot: &Bot) -> Vec<CheckLine> {
         lyrics_ovh,
         tools,
         tmp,
+        bot_metrics,
+        process,
+        worker_stats,
+        cache_lookup,
+        url_parser,
+        cover_resize,
+        collage_render,
+        loudness,
     ]
 }
 
@@ -216,11 +260,15 @@ pub fn render_report(lang: Lang, lines: &[CheckLine], total: Duration) -> String
 
 fn render_line(line: &CheckLine) -> String {
     let mark = if line.ok { "✓" } else { "✗" };
-    let mut text = format!(
-        "{mark} {} · <b>{}</b>",
-        escape_html(line.name),
-        millis(line.elapsed)
-    );
+    let mut text = if line.elapsed.is_zero() {
+        format!("{mark} {}", escape_html(line.name))
+    } else {
+        format!(
+            "{mark} {} · <b>{}</b>",
+            escape_html(line.name),
+            millis(line.elapsed)
+        )
+    };
     let detail = line.detail.trim();
     if !detail.is_empty() {
         text.push_str(" · ");
@@ -260,7 +308,16 @@ fn shorten(value: &str, max_chars: usize) -> String {
 }
 
 fn millis(duration: Duration) -> String {
-    format!("{} ms", duration.as_millis())
+    let micros = duration.as_secs_f64() * 1_000_000.0;
+    if micros < 10.0 {
+        format!("{micros:.2} µs")
+    } else if micros < 1_000.0 {
+        format!("{micros:.0} µs")
+    } else if micros < 10_000.0 {
+        format!("{:.1} ms", micros / 1_000.0)
+    } else {
+        format!("{} ms", duration.as_millis())
+    }
 }
 
 fn secs(duration: Duration) -> String {
@@ -334,18 +391,103 @@ async fn check_postgres(state: &AppState) -> Result<String, String> {
     ))
 }
 
-async fn check_worker(http: &reqwest::Client, url: &str) -> Result<String, String> {
-    if url.eq_ignore_ascii_case("off") {
-        return Ok("skipped (WORKER_HEALTH_URL=off)".to_owned());
+/// Worker liveness from its Postgres heartbeat, plus `GET WORKER_HEALTH_URL`
+/// when the operator set one.
+async fn check_worker(
+    state: &AppState,
+    http: &reqwest::Client,
+    health_url: Option<&str>,
+) -> Result<String, String> {
+    let raw = state
+        .db
+        .get_meta(WORKER_HEARTBEAT_KEY)
+        .await
+        .map_err(|error| format!("heartbeat query failed: {error}"))?;
+    let heartbeat = describe_heartbeat(raw.as_deref(), common::time::unix_now());
+    let Some(url) = health_url else {
+        return heartbeat;
+    };
+    let http_part = match http_probe(http, url).await {
+        Ok(probe) => {
+            let body = String::from_utf8_lossy(&probe.body);
+            let text = format!("healthz HTTP {} {}", probe.status, shorten(body.trim(), 40));
+            if probe.is_success() {
+                Ok(text)
+            } else {
+                Err(text)
+            }
+        }
+        Err(error) => Err(format!("healthz {error}")),
+    };
+    match (heartbeat, http_part) {
+        (Ok(beat), Ok(http)) => Ok(format!("{beat} · {http}")),
+        (Ok(beat), Err(http)) | (Err(beat), Ok(http)) | (Err(beat), Err(http)) => {
+            Err(format!("{beat} · {http}"))
+        }
     }
-    let probe = http_probe(http, url).await?;
-    let body = String::from_utf8_lossy(&probe.body);
-    let body = shorten(body.trim(), 60);
-    let text = format!("HTTP {} · {body}", probe.status);
-    if probe.is_success() {
+}
+
+/// What the worker publishes in its heartbeat row: liveness plus the
+/// latency of its own Rust pipeline, read from its Prometheus histograms.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WorkerHeartbeat {
+    /// Unix seconds of the last write.
+    pub at: i64,
+    pub worker: String,
+    pub rss_mb: Option<f64>,
+    pub downloads: Option<LatencyStats>,
+    pub uploads: Option<LatencyStats>,
+    pub download_errors: u64,
+}
+
+/// Count and latency quantiles of one histogram since process start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LatencyStats {
+    pub count: u64,
+    pub avg_secs: f64,
+    pub p50_secs: f64,
+    pub p95_secs: f64,
+}
+
+/// Build the worker's heartbeat from its own `/metrics` text.
+pub fn worker_heartbeat(now: i64, worker_id: &str, metrics_text: &str) -> WorkerHeartbeat {
+    WorkerHeartbeat {
+        at: now,
+        worker: worker_id.to_owned(),
+        rss_mb: process_rss_mb(),
+        downloads: histogram_stats(metrics_text, "music_bot_download_seconds"),
+        uploads: histogram_stats(metrics_text, "music_bot_upload_seconds"),
+        download_errors: counter_total(metrics_text, "music_bot_download_errors_total") as u64,
+    }
+}
+
+fn parse_heartbeat(raw: Option<&str>) -> Result<WorkerHeartbeat, String> {
+    let raw = raw.ok_or_else(|| {
+        "no heartbeat yet: the worker is not running or predates 4.3.3".to_owned()
+    })?;
+    serde_json::from_str(raw).map_err(|_| "unreadable heartbeat".to_owned())
+}
+
+fn describe_heartbeat(raw: Option<&str>, now: i64) -> Result<String, String> {
+    let beat = parse_heartbeat(raw)?;
+    let age = (now - beat.at).max(0);
+    let worker: String = beat.worker.chars().take(8).collect();
+    let mut text = format!("heartbeat {} ago · worker {worker}", human_age(age));
+    if let Some(rss) = beat.rss_mb {
+        text.push_str(&format!(" · RSS {rss:.0} MB"));
+    }
+    if age <= WORKER_HEARTBEAT_STALE_SECS {
         Ok(text)
     } else {
-        Err(text)
+        Err(format!("last {text}: no worker is taking jobs"))
+    }
+}
+
+fn human_age(secs: i64) -> String {
+    match secs {
+        0..=119 => format!("{secs} s"),
+        120..=7_199 => format!("{} min", secs / 60),
+        _ => format!("{} h", secs / 3600),
     }
 }
 
@@ -581,6 +723,472 @@ async fn check_tmp(state: &AppState) -> Result<String, String> {
     ))
 }
 
+// ------------------------------------------- bot's own speed and engines ---
+
+/// Handler and inline latency since process start, from the bot's own
+/// Prometheus histograms. The bold time is the median handler latency.
+async fn check_bot_metrics(state: &AppState, http: &reqwest::Client) -> CheckLine {
+    let name = "Bot: handlers (since start)";
+    let Some(addr) = state.config.metrics_addr else {
+        return CheckLine {
+            ok: true,
+            name,
+            elapsed: Duration::ZERO,
+            detail: "metrics are off (METRICS_ADDR)".to_owned(),
+        };
+    };
+    let host = if addr.ip().is_unspecified() {
+        "127.0.0.1".to_owned()
+    } else {
+        addr.ip().to_string()
+    };
+    let url = format!("http://{host}:{}/metrics", addr.port());
+    let text = match http_probe(http, &url).await {
+        Ok(probe) if probe.is_success() => String::from_utf8_lossy(&probe.body).into_owned(),
+        Ok(probe) => {
+            return CheckLine {
+                ok: false,
+                name,
+                elapsed: Duration::ZERO,
+                detail: format!("own /metrics HTTP {}", probe.status),
+            };
+        }
+        Err(error) => {
+            return CheckLine {
+                ok: false,
+                name,
+                elapsed: Duration::ZERO,
+                detail: format!("own /metrics: {error}"),
+            };
+        }
+    };
+    let Some(requests) = histogram_stats(&text, "music_bot_request_seconds") else {
+        return CheckLine {
+            ok: true,
+            name,
+            elapsed: Duration::ZERO,
+            detail: "no requests since start".to_owned(),
+        };
+    };
+    let mut detail = format!(
+        "median · {} requests · avg {} · p95 {}",
+        requests.count,
+        secs_short(requests.avg_secs),
+        secs_short(requests.p95_secs)
+    );
+    if let Some(inline) = histogram_stats(&text, "music_bot_inline_seconds") {
+        detail.push_str(&format!(
+            " · inline p50 {}, p95 {}",
+            secs_short(inline.p50_secs),
+            secs_short(inline.p95_secs)
+        ));
+    }
+    let total = counter_total(&text, "music_bot_requests_total");
+    if total > 0.0 {
+        let hits = counter_total(&text, "music_bot_cache_hits_total");
+        detail.push_str(&format!(
+            " · cache hits {:.0}%",
+            (hits / total * 100.0).min(100.0)
+        ));
+    }
+    CheckLine {
+        ok: true,
+        name,
+        elapsed: Duration::from_secs_f64(requests.p50_secs),
+        detail,
+    }
+}
+
+async fn check_process(state: &AppState) -> Result<String, String> {
+    let mut detail = format!("uptime {}", state.uptime());
+    if let Some(rss) = process_rss_mb() {
+        detail.push_str(&format!(" · RSS {rss:.0} MB"));
+    }
+    if let Some(threads) = proc_status_field("Threads:") {
+        detail.push_str(&format!(" · {threads} threads"));
+    }
+    Ok(detail)
+}
+
+/// The worker's download/upload latency, published in its heartbeat. The
+/// bold time is the median cold download.
+async fn check_worker_stats(state: &AppState) -> CheckLine {
+    let name = "Worker: downloads (since start)";
+    let raw = state.db.get_meta(WORKER_HEARTBEAT_KEY).await;
+    let beat = match raw {
+        Ok(raw) => parse_heartbeat(raw.as_deref()),
+        Err(error) => Err(format!("heartbeat query failed: {error}")),
+    };
+    let beat = match beat {
+        Ok(beat) => beat,
+        Err(detail) => {
+            return CheckLine {
+                ok: false,
+                name,
+                elapsed: Duration::ZERO,
+                detail,
+            };
+        }
+    };
+    let Some(downloads) = beat.downloads else {
+        return CheckLine {
+            ok: true,
+            name,
+            elapsed: Duration::ZERO,
+            detail: "no downloads since the worker started".to_owned(),
+        };
+    };
+    let mut detail = format!(
+        "median · {} downloads · avg {} · p95 {}",
+        downloads.count,
+        secs_short(downloads.avg_secs),
+        secs_short(downloads.p95_secs)
+    );
+    if let Some(uploads) = beat.uploads {
+        detail.push_str(&format!(
+            " · upload p50 {}, p95 {}",
+            secs_short(uploads.p50_secs),
+            secs_short(uploads.p95_secs)
+        ));
+    }
+    if beat.download_errors > 0 {
+        detail.push_str(&format!(" · {} failed", beat.download_errors));
+    }
+    CheckLine {
+        ok: true,
+        name,
+        elapsed: Duration::from_secs_f64(downloads.p50_secs),
+        detail,
+    }
+}
+
+/// One track-cache lookup (the fast path every repeat request takes).
+async fn check_cache_lookup(state: &AppState) -> Result<String, String> {
+    let key = common::domain::TrackKey::new(format!(
+        "youtube:selftest-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let hit = state
+        .manager
+        .get_cached(&key, 320)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(if hit.is_some() {
+        "unexpected hit for a random key".to_owned()
+    } else {
+        "Postgres track cache (miss for a random key)".to_owned()
+    })
+}
+
+const URL_SAMPLES: [&str; 8] = [
+    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    "https://youtu.be/jNQXAC9IVRw",
+    "https://music.youtube.com/watch?v=jNQXAC9IVRw",
+    "https://open.spotify.com/track/11dFghVXANMlKmJXsNCbNl",
+    "https://www.deezer.com/track/3135556",
+    "https://soundcloud.com/artist/track",
+    "https://music.apple.com/us/album/x/1440833098?i=1440833523",
+    "Metallica — Nothing Else Matters",
+];
+const URL_ROUNDS: usize = 2_000;
+
+/// CPU-bound engines run one after another on one blocking thread, so they
+/// do not skew each other's timings.
+async fn bench_cpu_engines(state: &AppState) -> [CheckLine; 3] {
+    let dir = state.config.tmp_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        [
+            bench_url_parser_sync(),
+            bench_cover_resize_sync(),
+            bench_collage_sync(&dir),
+        ]
+    })
+    .await
+    .unwrap_or_else(|error| {
+        [
+            failed_bench("Rust: link parser", &error),
+            failed_bench("Rust: cover resize", &error),
+            failed_bench("Rust: collage 3×3", &error),
+        ]
+    })
+}
+
+/// Offline link → provider/key parsing, the first step of every request.
+fn bench_url_parser_sync() -> CheckLine {
+    let started = Instant::now();
+    for _ in 0..URL_ROUNDS {
+        for sample in URL_SAMPLES {
+            std::hint::black_box(providers::key_from_input(std::hint::black_box(sample)));
+        }
+    }
+    let total = started.elapsed();
+    let ops = (URL_ROUNDS * URL_SAMPLES.len()) as u32;
+    CheckLine {
+        ok: true,
+        name: "Rust: link parser",
+        elapsed: total / ops,
+        detail: format!("per link · {ops} links in {}", millis(total)),
+    }
+}
+
+fn synthetic_jpeg(side: u32, seed: u32) -> Option<Vec<u8>> {
+    let image = image::RgbImage::from_fn(side, side, |x, y| {
+        image::Rgb([
+            ((x + seed * 37) % 256) as u8,
+            ((y + seed * 53) % 256) as u8,
+            ((x ^ y) % 256) as u8,
+        ])
+    });
+    let mut out = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Jpeg,
+        )
+        .ok()?;
+    Some(out)
+}
+
+/// Decode + resize + re-encode of album art, done for every delivered track.
+fn bench_cover_resize_sync() -> CheckLine {
+    let name = "Rust: cover resize";
+    let Some(source) = synthetic_jpeg(1000, 1) else {
+        return failed_bench(name, "cannot build a test JPEG");
+    };
+    const ROUNDS: u32 = 3;
+    let started = Instant::now();
+    let mut last = None;
+    for _ in 0..ROUNDS {
+        last = collage::downscale_cover(&source, 320);
+    }
+    let per = started.elapsed() / ROUNDS;
+    match last {
+        Some(out) => CheckLine {
+            ok: true,
+            name,
+            elapsed: per,
+            detail: format!(
+                "per cover · 1000×1000 JPEG {} → 320 px {}",
+                size(source.len()),
+                size(out.len())
+            ),
+        },
+        None => failed_bench(name, "downscale returned nothing"),
+    }
+}
+
+/// `/collage` renderer: 9 cover decodes, canvas drawing and PNG encode.
+fn bench_collage_sync(dir: &std::path::Path) -> CheckLine {
+    let name = "Rust: collage 3×3";
+    let items: Option<Vec<collage::CollageItem>> = (0..9u32)
+        .map(|index| {
+            synthetic_jpeg(400, index).map(|cover| collage::CollageItem {
+                name: format!("Track {index}"),
+                secondary: Some("Artist".to_owned()),
+                playcount: u64::from(100 - index),
+                cover: Some(cover.into()),
+            })
+        })
+        .collect();
+    let Some(items) = items else {
+        return failed_bench(name, "cannot build test covers");
+    };
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        return failed_bench(name, error);
+    }
+    let path = dir.join(format!("selftest-{}.png", uuid::Uuid::new_v4().simple()));
+    let started = Instant::now();
+    let result = collage::render("Self-test", &items, 3, &path);
+    let elapsed = started.elapsed();
+    let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    let _ = std::fs::remove_file(&path);
+    match result {
+        Ok(()) => CheckLine {
+            ok: true,
+            name,
+            elapsed,
+            detail: format!("9 covers → PNG {}", size(bytes as usize)),
+        },
+        Err(error) => failed_bench(name, error),
+    }
+}
+
+async fn bench_loudness(state: &AppState) -> CheckLine {
+    bench_loudness_in(&state.config.tmp_dir).await
+}
+
+/// `/normalize` engine: pure-Rust EBU R128 loudness + true peak over 10 s of
+/// generated 44.1 kHz stereo audio.
+async fn bench_loudness_in(dir: &std::path::Path) -> CheckLine {
+    let name = "Rust: loudness EBU R128";
+    const SECONDS: u32 = 10;
+    let path = dir.join(format!("selftest-{}.wav", uuid::Uuid::new_v4().simple()));
+    if let Err(error) = tokio::fs::create_dir_all(dir).await {
+        return failed_bench(name, error);
+    }
+    if let Err(error) = tokio::fs::write(&path, sine_wav(SECONDS)).await {
+        return failed_bench(name, error);
+    }
+    let started = Instant::now();
+    let gain = audio::compute_normalization_gain_db(path.clone(), -14.0, -1.0).await;
+    let elapsed = started.elapsed();
+    let _ = tokio::fs::remove_file(&path).await;
+    match gain {
+        Some(gain) => CheckLine {
+            ok: true,
+            name,
+            elapsed,
+            detail: format!(
+                "{SECONDS} s of audio · {:.0}× realtime · gain {gain:+.1} dB",
+                f64::from(SECONDS) / elapsed.as_secs_f64().max(1e-6)
+            ),
+        },
+        None => failed_bench(name, "analysis returned nothing"),
+    }
+}
+
+/// 16-bit PCM stereo WAV with a 440 Hz tone at about -12 dBFS.
+fn sine_wav(seconds: u32) -> Vec<u8> {
+    const RATE: u32 = 44_100;
+    const CHANNELS: u16 = 2;
+    let frames = RATE * seconds;
+    let data_len = frames * u32::from(CHANNELS) * 2;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&CHANNELS.to_le_bytes());
+    out.extend_from_slice(&RATE.to_le_bytes());
+    out.extend_from_slice(&(RATE * u32::from(CHANNELS) * 2).to_le_bytes());
+    out.extend_from_slice(&(CHANNELS * 2).to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for frame in 0..frames {
+        let phase = f64::from(frame) * 440.0 * std::f64::consts::TAU / f64::from(RATE);
+        let sample = (phase.sin() * 0.25 * f64::from(i16::MAX)) as i16;
+        for _ in 0..CHANNELS {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn failed_bench(name: &'static str, error: impl std::fmt::Display) -> CheckLine {
+    CheckLine {
+        ok: false,
+        name,
+        elapsed: Duration::ZERO,
+        detail: error.to_string(),
+    }
+}
+
+/// Seconds as a compact human value: `85 ms`, `1.24 s`.
+fn secs_short(seconds: f64) -> String {
+    if seconds < 1.0 {
+        format!("{:.0} ms", seconds * 1000.0)
+    } else {
+        format!("{seconds:.2} s")
+    }
+}
+
+fn proc_status_field(field: &str) -> Option<String> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .map(|value| value.trim().to_owned())
+}
+
+/// Resident memory of this process (Linux), in MB.
+pub fn process_rss_mb() -> Option<f64> {
+    let value = proc_status_field("VmRSS:")?;
+    let kb: f64 = value.split_whitespace().next()?.parse().ok()?;
+    Some(kb / 1024.0)
+}
+
+/// Sum of a counter over all label sets in Prometheus text format.
+pub fn counter_total(text: &str, name: &str) -> f64 {
+    text.lines()
+        .filter_map(|line| metric_sample(line, name))
+        .map(|(_, value)| value)
+        .sum()
+}
+
+/// `metric{labels} value` → (labels, value) when the metric name matches.
+fn metric_sample<'a>(line: &'a str, name: &str) -> Option<(&'a str, f64)> {
+    let rest = line.strip_prefix(name)?;
+    let (labels, value) = if let Some(inner) = rest.strip_prefix('{') {
+        let close = inner.find('}')?;
+        (&inner[..close], &inner[close + 1..])
+    } else if rest.starts_with(' ') {
+        ("", rest)
+    } else {
+        return None;
+    };
+    let value = value.split_whitespace().next()?.parse::<f64>().ok()?;
+    Some((labels, value))
+}
+
+/// Count, mean and p50/p95 (linear interpolation inside buckets, like
+/// PromQL's `histogram_quantile`) of a histogram summed over label sets.
+/// `None` when the histogram has no samples.
+pub fn histogram_stats(text: &str, name: &str) -> Option<LatencyStats> {
+    let bucket_name = format!("{name}_bucket");
+    let mut buckets: Vec<(f64, f64)> = Vec::new();
+    for (labels, value) in text
+        .lines()
+        .filter_map(|line| metric_sample(line, &bucket_name))
+    {
+        let le = labels.split(',').find_map(|pair| {
+            let raw = pair.trim().strip_prefix("le=")?.trim_matches('"');
+            if raw == "+Inf" {
+                Some(f64::INFINITY)
+            } else {
+                raw.parse::<f64>().ok()
+            }
+        })?;
+        match buckets.iter_mut().find(|(bound, _)| *bound == le) {
+            Some((_, count)) => *count += value,
+            None => buckets.push((le, value)),
+        }
+    }
+    buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let count = counter_total(text, &format!("{name}_count"));
+    if count <= 0.0 || buckets.is_empty() {
+        return None;
+    }
+    let sum = counter_total(text, &format!("{name}_sum"));
+    let quantile = |q: f64| {
+        let rank = q * count;
+        let mut lower_bound = 0.0;
+        let mut lower_count = 0.0;
+        for &(bound, cumulative) in &buckets {
+            if cumulative >= rank {
+                if bound.is_infinite() {
+                    return lower_bound;
+                }
+                let in_bucket = cumulative - lower_count;
+                if in_bucket <= 0.0 {
+                    return bound;
+                }
+                return lower_bound + (bound - lower_bound) * (rank - lower_count) / in_bucket;
+            }
+            lower_bound = bound;
+            lower_count = cumulative;
+        }
+        lower_bound
+    };
+    Some(LatencyStats {
+        count: count as u64,
+        avg_secs: sum / count,
+        p50_secs: quantile(0.5),
+        p95_secs: quantile(0.95),
+    })
+}
+
 // --------------------------------------------------------------- helpers ---
 
 fn err(error: impl std::fmt::Display) -> String {
@@ -772,6 +1380,94 @@ mod tests {
         assert_eq!(speed(1_000_000, Duration::from_secs(1)), "8.0 Mbit/s");
         assert_eq!(shorten("a\n b   c", 10), "a b c");
         assert_eq!(shorten("abcdef", 4), "abc…");
+    }
+
+    fn beat_json(at: i64, worker: &str) -> String {
+        serde_json::to_string(&WorkerHeartbeat {
+            at,
+            worker: worker.to_owned(),
+            rss_mb: Some(84.6),
+            ..WorkerHeartbeat::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn heartbeat_age_decides_worker_status() {
+        let now = 1_000_000;
+        let fresh = describe_heartbeat(Some(&beat_json(now - 12, "abcdef0123456789")), now);
+        assert_eq!(
+            fresh,
+            Ok("heartbeat 12 s ago · worker abcdef01 · RSS 85 MB".to_owned())
+        );
+        let stale = describe_heartbeat(Some(&beat_json(now - 600, "w")), now).unwrap_err();
+        assert!(stale.contains("10 min ago"), "{stale}");
+        assert!(describe_heartbeat(None, now).is_err());
+        assert!(describe_heartbeat(Some("garbage"), now).is_err());
+    }
+
+    const METRICS: &str = "\
+# TYPE music_bot_request_seconds histogram
+music_bot_request_seconds_bucket{kind=\"text\",le=\"0.01\"} 2
+music_bot_request_seconds_bucket{kind=\"text\",le=\"0.1\"} 8
+music_bot_request_seconds_bucket{kind=\"text\",le=\"1\"} 10
+music_bot_request_seconds_bucket{kind=\"text\",le=\"+Inf\"} 10
+music_bot_request_seconds_sum{kind=\"text\"} 0.9
+music_bot_request_seconds_count{kind=\"text\"} 10
+music_bot_request_seconds_bucket{kind=\"callback\",le=\"0.01\"} 0
+music_bot_request_seconds_bucket{kind=\"callback\",le=\"0.1\"} 0
+music_bot_request_seconds_bucket{kind=\"callback\",le=\"1\"} 10
+music_bot_request_seconds_bucket{kind=\"callback\",le=\"+Inf\"} 10
+music_bot_request_seconds_sum{kind=\"callback\"} 5.1
+music_bot_request_seconds_count{kind=\"callback\"} 10
+music_bot_requests_total{kind=\"text\"} 10
+music_bot_requests_total{kind=\"callback\"} 10
+music_bot_cache_hits_total 5
+";
+
+    #[test]
+    fn histograms_merge_label_sets_and_interpolate_quantiles() {
+        let stats = histogram_stats(METRICS, "music_bot_request_seconds").unwrap();
+        assert_eq!(stats.count, 20);
+        assert!((stats.avg_secs - 0.3).abs() < 1e-9);
+        // Merged cumulative buckets: ≤0.01 → 2, ≤0.1 → 8, ≤1 → 20.
+        // 10th of 20 sits in (0.1, 1]: 0.1 + 0.9 × 2/12 = 0.25.
+        assert!((stats.p50_secs - 0.25).abs() < 1e-9, "{}", stats.p50_secs);
+        // 19th of 20: 0.1 + 0.9 × 11/12 = 0.925.
+        assert!((stats.p95_secs - 0.925).abs() < 1e-9, "{}", stats.p95_secs);
+        assert!(histogram_stats(METRICS, "music_bot_inline_seconds").is_none());
+        assert_eq!(counter_total(METRICS, "music_bot_requests_total"), 20.0);
+        assert_eq!(counter_total(METRICS, "music_bot_cache_hits_total"), 5.0);
+    }
+
+    #[test]
+    fn worker_heartbeat_reads_its_histograms() {
+        let text = METRICS.replace("music_bot_request_seconds", "music_bot_download_seconds");
+        let beat = worker_heartbeat(7, "id", &text);
+        assert_eq!(beat.at, 7);
+        assert_eq!(beat.downloads.map(|stats| stats.count), Some(20));
+        assert!(beat.uploads.is_none());
+        let round = parse_heartbeat(Some(&serde_json::to_string(&beat).unwrap())).unwrap();
+        assert_eq!(round, beat);
+    }
+
+    #[test]
+    fn rust_engine_benchmarks_run() {
+        let url = bench_url_parser_sync();
+        assert!(url.ok, "{url:?}");
+        let cover = bench_cover_resize_sync();
+        assert!(cover.ok, "{cover:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let collage = bench_collage_sync(dir.path());
+        assert!(collage.ok, "{collage:?}");
+    }
+
+    #[tokio::test]
+    async fn loudness_benchmark_runs_on_a_generated_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = bench_loudness_in(dir.path()).await;
+        assert!(line.ok, "{line:?}");
+        assert!(line.detail.contains("realtime"), "{}", line.detail);
     }
 
     #[tokio::test]

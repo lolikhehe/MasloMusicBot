@@ -54,6 +54,9 @@ async fn async_main() -> anyhow::Result<()> {
     let db = Db::connect(&config.database_url).await?;
     janitor::spawn_tmp_only(config.tmp_dir.clone());
     let ready = Arc::new(AtomicBool::new(false));
+    // The heartbeat reads the same histograms /metrics serves, so it needs its
+    // own handle even when the HTTP listener is off.
+    let heartbeat_metrics = metrics_handle.clone();
     if let Some(addr) = config.metrics_addr {
         health::serve(addr, db.clone(), metrics_handle, ready.clone()).await?;
     } else {
@@ -98,6 +101,11 @@ async fn async_main() -> anyhow::Result<()> {
 
     info!(%worker_id, "worker ready; waiting for jobs");
     ready.store(true, Ordering::Relaxed);
+    let heartbeat_task = tokio::spawn(heartbeat_loop(
+        db.clone(),
+        worker_id.clone(),
+        heartbeat_metrics,
+    ));
     drain(&db, &worker_id, &state, &mut tasks, &shutting_down).await;
 
     let shutdown_future = shutdown::wait_for_shutdown();
@@ -129,6 +137,7 @@ async fn async_main() -> anyhow::Result<()> {
     // unfinished rows and the final telemetry flush.
     ready.store(false, Ordering::Relaxed);
     listener_task_handle.abort();
+    heartbeat_task.abort();
     let finish = tokio::time::timeout(Duration::from_secs(55), async {
         while tasks.join_next().await.is_some() {}
     });
@@ -146,6 +155,30 @@ async fn async_main() -> anyhow::Result<()> {
     }
     info!("worker stopped");
     Ok(())
+}
+
+/// Publishes liveness and this worker's download/upload latency to Postgres,
+/// where the bot's `/selftest` reads it. Postgres is the one thing the bot and
+/// the worker always share, whatever the hosting (compose, Northflank, …).
+async fn heartbeat_loop(
+    db: Db,
+    worker_id: String,
+    metrics: metrics_exporter_prometheus::PrometheusHandle,
+) {
+    use telegram::bot::selftest::{WORKER_HEARTBEAT_EVERY, WORKER_HEARTBEAT_KEY, worker_heartbeat};
+    let mut tick = tokio::time::interval(WORKER_HEARTBEAT_EVERY);
+    loop {
+        tick.tick().await;
+        let beat = worker_heartbeat(common::time::unix_now(), &worker_id, &metrics.render());
+        match serde_json::to_string(&beat) {
+            Ok(value) => {
+                if let Err(error) = db.set_meta(WORKER_HEARTBEAT_KEY, &value).await {
+                    warn!(%error, "could not write worker heartbeat");
+                }
+            }
+            Err(error) => warn!(%error, "could not encode worker heartbeat"),
+        }
+    }
 }
 
 /// Owns the PgListener so reconnection never borrows across the main select.
