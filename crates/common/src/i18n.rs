@@ -108,7 +108,7 @@ pub fn help(lang: Lang, is_admin: bool) -> String {
         )
     );
     if is_admin {
-        match lang {
+        let admin = match lang {
             Lang::Uk => format!(
                 "{base}\n\n<b>Адмін</b>\n/stats — лічильники\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;ключ або url&gt;\n/broadcast &lt;текст&gt; — одноразова розсилка всім відомим користувачам"
             ),
@@ -117,10 +117,45 @@ pub fn help(lang: Lang, is_admin: bool) -> String {
                 "{base}\n\n<b>Admin</b>\n/stats — counters\n/ban &lt;id&gt;\n/unban &lt;id&gt;\n/purge &lt;key or url&gt;\n/broadcast &lt;text&gt; — one-off notice to all known users",
                 base = base
             ),
-        }
+        };
+        format!(
+            "{admin}{}",
+            pick(
+                lang,
+                "\n/selftest — check connections and speed from the bot's server",
+                "\n/selftest — перевірити з'єднання та швидкість із сервера бота",
+            )
+        )
     } else {
         base
     }
+}
+
+/// `/selftest`: first message, sent before the probes start.
+pub fn selftest_running(lang: Lang) -> &'static str {
+    pick(
+        lang,
+        "∴ Checking connection and speed… (10-20 s)",
+        "∴ Перевіряю з'єднання та швидкість… (10-20 с)",
+    )
+}
+
+/// `/selftest`: report header (HTML).
+pub fn selftest_title(lang: Lang) -> &'static str {
+    pick(
+        lang,
+        "∴ <b>Self-test</b> · requests from the bot's server",
+        "∴ <b>Самоперевірка</b> · запити з сервера бота",
+    )
+}
+
+/// `/selftest` while another run is still in progress.
+pub fn selftest_busy(lang: Lang) -> &'static str {
+    pick(
+        lang,
+        "⏳ A self-test is already running. Try again in a minute.",
+        "⏳ Самоперевірка вже триває. Спробуйте за хвилину.",
+    )
 }
 
 /// `/lyrics` help text. The command accepts an explicit query, the last sent

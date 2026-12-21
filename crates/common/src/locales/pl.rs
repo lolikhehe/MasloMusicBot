@@ -501,6 +501,10 @@ Polecenia (np. /trk, /alb) oraz automatyczne rozpoznawanie linków muzycznych (S
         "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => {
             Some("Użycie: /trk &lt;nazwa utworu lub link&gt;\nPrzykład: /trk Candlemass Solitude")
         }
+        "∴ Checking connection and speed… (10-20 s)" => Some("∴ Sprawdzam połączenie i szybkość… (10-20 s)"),
+        "∴ <b>Self-test</b> · requests from the bot's server" => Some("∴ <b>Autotest</b> · zapytania z serwera bota"),
+        "\n/selftest — check connections and speed from the bot's server" => Some("\n/selftest — sprawdź połączenia i szybkość z serwera bota"),
+        "⏳ A self-test is already running. Try again in a minute." => Some("⏳ Autotest już trwa. Spróbuj ponownie za minutę."),
         _ => None,
     }
 }

@@ -657,6 +657,27 @@ impl DownloadManager {
         }
     }
 
+    /// `/selftest` probe: one live search on `source`, bypassing both search
+    /// caches so the timing reflects the real upstream round trip.
+    pub async fn probe_search(
+        &self,
+        source: Provider,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, DownloadError> {
+        match source {
+            Provider::SoundCloud => self.ytdlp.search_soundcloud(query, limit).await,
+            Provider::Deezer => self.external.deezer_search(query, limit).await,
+            _ => self.ytdlp.search(query, limit).await,
+        }
+    }
+
+    /// `/selftest` probe: full ytdlprs metadata extraction for one URL (the
+    /// step that breaks first when YouTube changes its player).
+    pub async fn probe_metadata(&self, url: &str) -> Result<TrackMeta, DownloadError> {
+        self.ytdlp.metadata(url).await.map(|info| info.meta)
+    }
+
     /// Resolve just enough metadata to show a track in inline results without
     /// downloading it.
     pub async fn describe(&self, mut request: TrackRequest) -> Result<TrackRequest, DownloadError> {

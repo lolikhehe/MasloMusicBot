@@ -217,6 +217,32 @@ async fn help_command_is_answered() {
 }
 
 #[tokio::test]
+async fn selftest_is_admin_only() {
+    let bot = spawn_bot().await;
+    inject_text(&bot.api, 1, 102, "/selftest");
+
+    wait_until(10_000, || async { !messages(&bot.api).is_empty() })
+        .await
+        .expect("no answer to /selftest");
+    let text = messages(&bot.api)[0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        text.contains("Admins only") || text.contains("Лише для адміністраторів"),
+        "non-admin /selftest must be refused: {text}"
+    );
+}
+
+#[tokio::test]
+async fn selftest_queue_snapshot_reads_the_job_ledger() {
+    let db = Db::connect(&database_url()).await.expect("db");
+    let snapshot = db.queue_snapshot().await.expect("queue snapshot");
+    assert!(snapshot.queued >= 0 && snapshot.active >= 0);
+    assert!(snapshot.oldest_queued_age_secs.is_none_or(|age| age >= 0));
+}
+
+#[tokio::test]
 async fn lyrics_command_uses_public_mock_sources() {
     let bot = spawn_bot().await;
     inject_text(&bot.api, 2, 102, "/lyrics Artist — Title");

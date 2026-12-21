@@ -214,6 +214,8 @@ pub enum Command {
     Cover,
     /// `/pod <RSS/Atom URL>` — subscribe; `/pod list` / `/pod del <n>`.
     Podcast(Option<String>),
+    /// `/selftest` — admin-only live connection and speed check.
+    SelfTest,
     Unknown(String),
 }
 
@@ -284,6 +286,7 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<Command> {
         "ban" => Command::Ban(args.parse::<i64>().ok()),
         "unban" => Command::Unban(args.parse::<i64>().ok()),
         "purge" => Command::Purge((!args.is_empty()).then_some(args)),
+        "selftest" | "self_test" | "самоперевірка" => Command::SelfTest,
         other => Command::Unknown(other.to_owned()),
     };
     Some(command)
@@ -491,6 +494,13 @@ pub async fn handle_command(
             let stats = state.db.stats().await?;
             let text = i18n::stats(lang, &stats, &state.uptime());
             send_plain(bot, msg.chat.id, text).await?;
+        }
+        Command::SelfTest => {
+            if !is_admin {
+                send_plain(bot, msg.chat.id, i18n::admin_only(lang)).await?;
+                return Ok(());
+            }
+            crate::bot::selftest::handle(state, bot, msg, lang).await?;
         }
         Command::Ban(target) => {
             if !is_admin {
@@ -1530,6 +1540,15 @@ mod tests {
     #[test]
     fn parses_commands_and_suffix() {
         assert_eq!(parse_command("/start", "bot"), Some(Command::Start));
+        assert_eq!(parse_command("/selftest", "bot"), Some(Command::SelfTest));
+        assert_eq!(
+            parse_command("/selftest@bot", "bot"),
+            Some(Command::SelfTest)
+        );
+        assert_eq!(
+            parse_command("/САМОПЕРЕВІРКА", "bot"),
+            Some(Command::SelfTest)
+        );
         assert_eq!(
             parse_command("/help@other", "bot"),
             None,

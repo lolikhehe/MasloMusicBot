@@ -34,6 +34,14 @@ pub struct Db {
     seen: Arc<Mutex<(HashMap<i64, i64>, i64)>>,
 }
 
+/// Worker queue depth reported by `/selftest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueSnapshot {
+    pub queued: i64,
+    pub active: i64,
+    pub oldest_queued_age_secs: Option<i64>,
+}
+
 /// `last_seen_at` is bookkeeping for the release broadcast and admin stats;
 /// one write per active user per five minutes is plenty.
 const LAST_SEEN_INTERVAL_SECS: i64 = 5 * 60;
@@ -351,6 +359,29 @@ impl Db {
             pool,
             seen: Arc::new(Mutex::new((HashMap::new(), 0))),
         }
+    }
+
+    /// `/selftest`: worker queue depth. `oldest_queued_at` is the unix time of
+    /// the oldest job still waiting for a worker (`None` when nothing waits).
+    pub async fn queue_snapshot(&self) -> AppResult<QueueSnapshot> {
+        let row = sqlx::query!(
+            r#"SELECT
+                 COUNT(*) FILTER (WHERE status = 'queued' AND NOT cancel_requested) AS "queued!",
+                 COUNT(*) FILTER (WHERE status IN ('downloading', 'uploading')) AS "active!",
+                 MIN(created_at) FILTER (WHERE status = 'queued' AND NOT cancel_requested) AS oldest_queued_at
+               FROM download_jobs
+               WHERE status IN ('queued', 'downloading', 'uploading')"#
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(QueueSnapshot {
+            queued: row.queued,
+            active: row.active,
+            oldest_queued_age_secs: row
+                .oldest_queued_at
+                .map(|created| (unix_now() - created).max(0)),
+        })
     }
 
     /// Lightweight liveness check used by /healthz.

@@ -505,6 +505,10 @@ Opdrachten (zoals /trk, /alb) en automatische muzieklinks (Spotify, YouTube, Dee
         "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => {
             Some("Gebruik: /trk &lt;nummer of link&gt;\nVoorbeeld: /trk Candlemass Solitude")
         }
+        "∴ Checking connection and speed… (10-20 s)" => Some("∴ Verbinding en snelheid controleren… (10-20 s)"),
+        "∴ <b>Self-test</b> · requests from the bot's server" => Some("∴ <b>Zelftest</b> · verzoeken vanaf de server van de bot"),
+        "\n/selftest — check connections and speed from the bot's server" => Some("\n/selftest — verbindingen en snelheid controleren vanaf de botserver"),
+        "⏳ A self-test is already running. Try again in a minute." => Some("⏳ Er loopt al een zelftest. Probeer het over een minuut opnieuw."),
         _ => None,
     }
 }

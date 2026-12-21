@@ -503,6 +503,10 @@ Commands (like /trk, /alb) and automatic music links (Spotify, YouTube, Deezer, 
         "Usage: /trk &lt;track name or link&gt;\nExample: /trk Candlemass Solitude" => Some(
             "Выкарыстанне: /trk &lt;назва трэка або спасылка&gt;\nПрыклад: /trk Candlemass Solitude",
         ),
+        "∴ Checking connection and speed… (10-20 s)" => Some("∴ Правяраю злучэнне і хуткасць… (10-20 с)"),
+        "∴ <b>Self-test</b> · requests from the bot's server" => Some("∴ <b>Самаправерка</b> · запыты з сервера бота"),
+        "\n/selftest — check connections and speed from the bot's server" => Some("\n/selftest — праверыць злучэнні і хуткасць з сервера бота"),
+        "⏳ A self-test is already running. Try again in a minute." => Some("⏳ Самаправерка ўжо ідзе. Паспрабуйце праз хвіліну."),
         _ => None,
     }
 }
